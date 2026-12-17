@@ -11,3 +11,7 @@ Uses the default five canonical triage labels (`needs-triage`, `needs-info`, `re
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+## Architecture & Code Standards
+
+- **Zero backward-compatibility compromises:** Never choose a suboptimal API, schema, or architecture for backward compatibility. Do not add legacy shims, dual APIs, fallback wrappers, or migration workarounds—always choose the cleanest, best-in-class design and replace old shapes directly.
