@@ -1,0 +1,347 @@
+use crate::protocol::{
+    HarnessModelsParams, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, SessionEventParams,
+    SessionInputRequestedParams, SessionInterruptParams, SessionRespondInputParams,
+    SessionRunParams, SessionSteerParams,
+};
+use crate::registry::{build_harnesses, find_harness};
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use zeron_harness::{CancellationToken, Harness, RunControls, SteerMessage, TurnControl};
+use zeron_proto::{AccessMode, RunRequest, SandboxLevel, UserInputAnswer, UserInputQuestion};
+
+struct ActiveSession {
+    steering: mpsc::Sender<SteerMessage>,
+    interrupt: CancellationToken,
+    pending_inputs: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>>,
+}
+
+#[derive(Clone)]
+pub struct BridgeState {
+    harnesses: Arc<Vec<Arc<dyn Harness>>>,
+    sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
+    seq: Arc<AtomicU64>,
+}
+
+impl BridgeState {
+    pub fn new() -> Self {
+        Self {
+            harnesses: Arc::new(build_harnesses()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+pub async fn run_server(addr: SocketAddr, expected_token: Option<String>) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    tracing::info!("agentcore-bridge listening on ws://{local_addr}");
+
+    let state = BridgeState::new();
+    let token = Arc::new(expected_token);
+
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let state = state.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            if let Err(err) = handle_connection(stream, peer, state, token).await {
+                tracing::warn!("ws connection {peer} ended: {err}");
+            }
+        });
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    state: BridgeState,
+    expected_token: Arc<Option<String>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let ws_stream = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, res: Response| {
+        if let Some(ref expected) = *expected_token {
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let expected_hdr = format!("Bearer {expected}");
+            if auth != expected_hdr {
+                let reject = tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(401)
+                    .body(None)
+                    .unwrap();
+                return Err(reject);
+            }
+        }
+        Ok(res)
+    })
+    .await?;
+
+    tracing::info!("client connected from {peer}");
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+
+    let writer = tokio::spawn(async move {
+        while let Some(text) = out_rx.recv().await {
+            if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(msg) = ws_rx.next().await {
+        let msg = msg?;
+        if let Message::Text(text) = msg {
+            let resp = dispatch_text(&text, &state, &out_tx).await;
+            if let Some(resp_json) = resp {
+                let _ = out_tx.send(resp_json);
+            }
+        }
+    }
+
+    writer.abort();
+    Ok(())
+}
+
+async fn dispatch_text(
+    raw: &str,
+    state: &BridgeState,
+    out_tx: &mpsc::UnboundedSender<String>,
+) -> Option<String> {
+    let req: JsonRpcRequest = match serde_json::from_str(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return serde_json::to_string(&JsonRpcResponse::err(
+                Value::Null,
+                -32700,
+                format!("Parse error: {e}"),
+            ))
+            .ok();
+        }
+    };
+
+    let id = req.id.clone().unwrap_or(Value::Null);
+    let response = match req.method.as_str() {
+        "bridge.health" => JsonRpcResponse::ok(id, json!({ "ok": true })),
+        "harness.list" => {
+            let list: Vec<Value> = state
+                .harnesses
+                .iter()
+                .map(|h| {
+                    json!({
+                        "id": h.id().as_str(),
+                        "name": h.display_name(),
+                        "installed": h.installed(),
+                        "supportsSteering": h.supports_steering(),
+                        "supportsPlan": h.supports_plan(),
+                    })
+                })
+                .collect();
+            JsonRpcResponse::ok(id, json!({ "harnesses": list }))
+        }
+        "harness.models" => match serde_json::from_value::<HarnessModelsParams>(req.params) {
+            Ok(p) => match find_harness(&state.harnesses, &p.harness_id) {
+                Some(h) => match h.models().await {
+                    Ok(models) => JsonRpcResponse::ok(id, json!({ "models": models })),
+                    Err(e) => JsonRpcResponse::err(id, -32000, e.to_string()),
+                },
+                None => JsonRpcResponse::err(id, -32602, format!("Unknown harness: {}", p.harness_id)),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "session.run" => match serde_json::from_value::<SessionRunParams>(req.params) {
+            Ok(p) => start_session_run(id, p, state.clone(), out_tx.clone()).await,
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "session.steer" => match serde_json::from_value::<SessionSteerParams>(req.params) {
+            Ok(p) => {
+                let sessions = state.sessions.lock().await;
+                if let Some(s) = sessions.get(&p.thread_id) {
+                    let _ = s.steering.send(SteerMessage::text(p.message)).await;
+                    JsonRpcResponse::ok(id, json!({ "ok": true }))
+                } else {
+                    JsonRpcResponse::err(id, -32001, "No active session")
+                }
+            }
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "session.interrupt" => match serde_json::from_value::<SessionInterruptParams>(req.params) {
+            Ok(p) => {
+                let sessions = state.sessions.lock().await;
+                if let Some(s) = sessions.get(&p.thread_id) {
+                    s.interrupt.cancel();
+                    JsonRpcResponse::ok(id, json!({ "ok": true }))
+                } else {
+                    JsonRpcResponse::err(id, -32001, "No active session")
+                }
+            }
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "session.respondInput" | "session.respond_input" => {
+            match serde_json::from_value::<SessionRespondInputParams>(req.params) {
+                Ok(p) => {
+                    let pending = {
+                        let sessions = state.sessions.lock().await;
+                        sessions
+                            .get(&p.thread_id)
+                            .map(|s| s.pending_inputs.clone())
+                    };
+                    if let Some(pending) = pending {
+                        let tx = pending.lock().await.remove(&p.request_id);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(p.answers);
+                            JsonRpcResponse::ok(id, json!({ "ok": true }))
+                        } else {
+                            JsonRpcResponse::err(id, -32002, "Unknown requestId")
+                        }
+                    } else {
+                        JsonRpcResponse::err(id, -32001, "No active session")
+                    }
+                }
+                Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+            }
+        }
+        other => JsonRpcResponse::err(id, -32601, format!("Method not found: {other}")),
+    };
+
+    serde_json::to_string(&response).ok()
+}
+
+async fn start_session_run(
+    id: Value,
+    params: SessionRunParams,
+    state: BridgeState,
+    out_tx: mpsc::UnboundedSender<String>,
+) -> JsonRpcResponse {
+    let harness = match find_harness(&state.harnesses, &params.harness_id) {
+        Some(h) => h.clone(),
+        None => {
+            return JsonRpcResponse::err(
+                id,
+                -32602,
+                format!("Unknown harness: {}", params.harness_id),
+            );
+        }
+    };
+
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let (steer_tx, steer_rx) = mpsc::channel(16);
+    let interrupt = CancellationToken::new();
+    let pending_inputs: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    {
+        let mut sessions = state.sessions.lock().await;
+        sessions.insert(
+            params.thread_id.clone(),
+            ActiveSession {
+                steering: steer_tx,
+                interrupt: interrupt.clone(),
+                pending_inputs: pending_inputs.clone(),
+            },
+        );
+    }
+
+    let thread_id = params.thread_id.clone();
+    let req_thread_id = params.thread_id.clone();
+    let out_for_input = out_tx.clone();
+    let pending_for_input = pending_inputs.clone();
+
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(move |questions: Vec<UserInputQuestion>| {
+            let (tx, rx) = oneshot::channel();
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let notif = JsonRpcNotification::new(
+                "session.input_requested",
+                SessionInputRequestedParams {
+                    thread_id: req_thread_id.clone(),
+                    request_id: request_id.clone(),
+                    questions,
+                },
+            );
+            if let Ok(json_str) = serde_json::to_string(&notif) {
+                let _ = out_for_input.send(json_str);
+            }
+            let pending = pending_for_input.clone();
+            tokio::spawn(async move {
+                pending.lock().await.insert(request_id, tx);
+            });
+            rx
+        }),
+        steering: steer_rx,
+        interrupt,
+        turn: TurnControl::default(),
+    };
+
+    let run_request = RunRequest {
+        prompt: params.prompt,
+        harness: Some(harness.id()),
+        model: params.model,
+        reasoning: None,
+        model_options: serde_json::Map::new(),
+        cwd: params.working_dir,
+        sandbox: SandboxLevel::DangerFullAccess,
+        auto_approve: true,
+        access: AccessMode::FullAccess,
+        plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
+        resume: params.provider_session_id,
+        attachments: Vec::new(),
+        worktree: None,
+        mcp: None,
+        extra_mcp: Vec::new(),
+        env: params.env.into_iter().collect(),
+        system_instructions: None,
+        disable_native_subagents: false,
+    };
+
+    tokio::spawn(async move {
+        match harness.run(run_request, controls).await {
+            Ok(mut stream) => {
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(event) => {
+                            let notif = JsonRpcNotification::new(
+                                "session.event",
+                                SessionEventParams {
+                                    thread_id: thread_id.clone(),
+                                    seq: state.next_seq(),
+                                    event,
+                                    provider_meta: None,
+                                },
+                            );
+                            if let Ok(text) = serde_json::to_string(&notif) {
+                                let _ = out_tx.send(text);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("harness stream error: {e}");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!("harness run failed: {e}");
+            }
+        }
+        state.sessions.lock().await.remove(&thread_id);
+    });
+
+    JsonRpcResponse::ok(id, json!({ "turnId": turn_id }))
+}
