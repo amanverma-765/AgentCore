@@ -1,6 +1,5 @@
 package com.ark.agentcore.di
 
-import com.ark.agentcore.domain.concurrency.ApplicationScope
 import com.ark.agentcore.domain.concurrency.DispatcherProvider
 import com.ark.agentcore.proot.ProotRuntimeConfig
 import com.ark.proot.RootfsSource
@@ -8,6 +7,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import org.koin.core.qualifier.named
 import org.koin.dsl.module
 
 private class DefaultDispatcherProvider : DispatcherProvider {
@@ -18,7 +18,7 @@ private class DefaultDispatcherProvider : DispatcherProvider {
 
 val appModule = module {
     single<DispatcherProvider> { DefaultDispatcherProvider() }
-    single { ApplicationScope(CoroutineScope(SupervisorJob() + get<DispatcherProvider>().default)) }
+    single<CoroutineScope>(named("app")) { CoroutineScope(SupervisorJob() + get<DispatcherProvider>().default) }
     single {
         ProotRuntimeConfig(
             rootfsSource = RootfsSource.PerAbi(

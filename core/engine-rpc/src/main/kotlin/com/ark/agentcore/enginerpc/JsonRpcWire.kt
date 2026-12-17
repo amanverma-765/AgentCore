@@ -6,6 +6,7 @@ import com.ark.agentcore.domain.model.TurnId
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -80,15 +81,21 @@ internal object AgentEventMapper {
             "toolResult" -> {
                 val callId = rawEvent["id"]?.jsonPrimitive?.contentOrNull ?: "call-$seq"
                 val isError = rawEvent["isError"]?.jsonPrimitive?.booleanOrNull ?: false
-                val output = rawEvent["output"]?.jsonPrimitive?.contentOrNull ?: ""
+                val output = rawEvent["output"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 AgentEvent.ToolCallFinished(
                     seq = seq,
                     callId = callId,
-                    outputJson = output.ifEmpty { "{}" },
+                    outputJson = JsonPrimitive(output).toString(),
                     isError = isError,
                     providerMetaJson = metaJson,
                 )
             }
+
+            "planUsage", "planUpdated" -> AgentEvent.PlanUpdated(
+                seq = seq,
+                planJson = rawEvent.toString(),
+                providerMetaJson = metaJson,
+            )
 
             "inputRequested" -> {
                 val requestId = rawEvent["requestId"]?.jsonPrimitive?.contentOrNull ?: "req-$seq"

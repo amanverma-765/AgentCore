@@ -3,6 +3,7 @@ package com.ark.agentcore.mvi.session
 import com.ark.agentcore.domain.model.Account
 import com.ark.agentcore.domain.model.AccountId
 import com.ark.agentcore.domain.model.AgentEvent
+import com.ark.agentcore.domain.model.AuthKind
 import com.ark.agentcore.domain.model.BridgeEndpoint
 import com.ark.agentcore.domain.model.BridgeEventEnvelope
 import com.ark.agentcore.domain.model.HarnessDescriptor
@@ -25,7 +26,7 @@ import com.ark.agentcore.domain.port.AgentBridgePort
 import com.ark.agentcore.domain.port.CredentialVaultPort
 import com.ark.agentcore.domain.port.GuestRuntimePort
 import com.ark.agentcore.domain.port.SessionRepository
-import com.ark.agentcore.domain.usecase.StartTurnUseCase
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,9 +38,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OrbitSessionStoreTest {
@@ -49,24 +52,23 @@ class OrbitSessionStoreTest {
         val repo = InMemorySessionRepository()
         val wsId = WorkspaceId("ws-1")
         val threadId = ThreadId("th-1")
-        val harnessId = HarnessId("claude")
+        val harnessId = HarnessId.CLAUDE_CODE
         repo.saveWorkspace(Workspace(wsId, "repo", "/root/repo", createdAtEpochMs = 1L))
         repo.saveThread(Thread(threadId, wsId, "Test", harnessId, "claude-sonnet", TurnStatus.IDLE, 1L))
 
         val bridge = FakeBridgePort()
-        val startTurn = StartTurnUseCase(FakeRuntimePort(), bridge, repo, FakeVaultPort(), clockMs = { 10L })
         val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val store = OrbitSessionStore(
                 scope = storeScope,
                 threadId = threadId,
-                startTurn = startTurn,
+                runtimePort = FakeRuntimePort(),
                 bridgePort = bridge,
                 sessionRepository = repo,
+                credentialVault = FakeVaultPort(),
                 clockMs = { 10L },
             )
 
-            // Wait for onCreate collectors to subscribe
             withTimeout(2_000) {
                 while (bridge.subscriberCount == 0) delay(5)
             }
@@ -74,39 +76,205 @@ class OrbitSessionStoreTest {
             store.sendMessage("Hi").join()
             assertEquals(TurnStatus.RUNNING, store.container.stateFlow.value.turnStatus)
 
-            bridge.emit(threadId, AgentEvent.TextDelta(seq = 1L, text = "Hello "))
-            bridge.emit(threadId, AgentEvent.TextDelta(seq = 2L, text = "world"))
+            bridge.emit(threadId, AgentEvent.ReasoningDelta(seq = 1L, text = "Thinking... "))
+            bridge.emit(threadId, AgentEvent.TextDelta(seq = 2L, text = "Hello "))
+            bridge.emit(threadId, AgentEvent.TextDelta(seq = 3L, text = "world"))
             withTimeout(2_000) {
-                store.container.stateFlow.first { it.streamingText == "Hello world" }
+                store.container.stateFlow.first {
+                    it.streamingReasoning == "Thinking... " && it.streamingText == "Hello world"
+                }
             }
 
-            bridge.emit(threadId, AgentEvent.TurnCompleted(seq = 3L, turnId = TurnId("t-1"), providerSessionId = "p-123"))
+            bridge.emit(threadId, AgentEvent.TurnCompleted(seq = 4L, turnId = TurnId("t-1"), providerSessionId = "p-123"))
             val state = withTimeout(2_000) {
-                store.container.stateFlow.first { it.turnStatus == TurnStatus.IDLE && it.transcript.size == 2 }
+                store.container.stateFlow.first { it.turnStatus == TurnStatus.IDLE && it.transcript.size == 3 }
             }
 
             assertEquals("", state.streamingText)
+            assertEquals("", state.streamingReasoning)
             assertEquals(TranscriptKind.USER, state.transcript[0].kind)
             assertEquals(1L, state.transcript[0].seq)
-            assertEquals(TranscriptKind.ASSISTANT, state.transcript[1].kind)
+            assertEquals(TranscriptKind.REASONING, state.transcript[1].kind)
             assertEquals(2L, state.transcript[1].seq)
+            assertTrue(state.transcript[1].contentJson.contains("Thinking..."))
+            assertEquals(TranscriptKind.ASSISTANT, state.transcript[2].kind)
+            assertEquals(3L, state.transcript[2].seq)
             assertEquals("p-123", repo.getProviderSessionRef(threadId, harnessId)?.providerSessionId)
+        } finally {
+            storeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `starts turn with oauth profile dir and resume ref`() = runBlocking {
+        val repo = InMemorySessionRepository()
+        val wsId = WorkspaceId("ws-1")
+        val threadId = ThreadId("th-oauth")
+        val harnessId = HarnessId.CLAUDE_CODE
+        val accountId = AccountId("acc-1")
+
+        repo.saveWorkspace(Workspace(wsId, "app", "/root/app", createdAtEpochMs = 1L))
+        repo.saveThread(Thread(threadId, wsId, "Fix bug", harnessId, "claude-sonnet", TurnStatus.IDLE, 1L))
+        repo.saveProviderSessionRef(ProviderSessionRef(threadId, harnessId, "prov-sess-99"))
+        repo.saveAccount(Account(accountId, harnessId, AuthKind.OAUTH, "work", isDefault = true))
+
+        val bridge = FakeBridgePort()
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val coordinator = SessionCoordinator(
+                appScope = storeScope,
+                runtimePort = FakeRuntimePort(),
+                bridgePort = bridge,
+                sessionRepository = repo,
+                credentialVault = FakeVaultPort(),
+                clockMs = { 100L },
+            )
+            val store = coordinator.storeFor(threadId)
+            store.sendMessage("Please fix the bug").join()
+
+            assertEquals(TurnStatus.RUNNING, repo.getThread(threadId)?.turnStatus)
+            val req = bridge.lastStartRequest!!
+            assertEquals("prov-sess-99", req.providerSessionId)
+            assertEquals("/var/lib/agentcore/accounts/claude-code/acc-1", req.env["CLAUDE_CONFIG_DIR"])
+        } finally {
+            storeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `marks thread failed in Room when ensureReady fails`() = runBlocking {
+        val repo = InMemorySessionRepository()
+        val wsId = WorkspaceId("ws-1")
+        val threadId = ThreadId("th-fail")
+        repo.saveWorkspace(Workspace(wsId, "app", "/root/app", createdAtEpochMs = 1L))
+        repo.saveThread(Thread(threadId, wsId, "Fix bug", HarnessId.CODEX, "gpt-5", TurnStatus.IDLE, 1L))
+
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = OrbitSessionStore(
+                scope = storeScope,
+                threadId = threadId,
+                runtimePort = FakeRuntimePort(failEnsureReady = true),
+                bridgePort = FakeBridgePort(),
+                sessionRepository = repo,
+                credentialVault = FakeVaultPort(),
+                clockMs = { 200L },
+            )
+            store.sendMessage("hello").join()
+            assertEquals(TurnStatus.FAILED, repo.getThread(threadId)?.turnStatus)
+            assertEquals(TurnStatus.FAILED, store.container.stateFlow.value.turnStatus)
+        } finally {
+            storeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `preserves partial streaming text in Room on turn interrupted`() = runBlocking {
+        val repo = InMemorySessionRepository()
+        val wsId = WorkspaceId("ws-1")
+        val threadId = ThreadId("th-int")
+        repo.saveWorkspace(Workspace(wsId, "repo", "/root/repo", createdAtEpochMs = 1L))
+        repo.saveThread(Thread(threadId, wsId, "Test", HarnessId.CLAUDE_CODE, "claude-sonnet", TurnStatus.IDLE, 1L))
+
+        val bridge = FakeBridgePort()
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = OrbitSessionStore(
+                scope = storeScope,
+                threadId = threadId,
+                runtimePort = FakeRuntimePort(),
+                bridgePort = bridge,
+                sessionRepository = repo,
+                credentialVault = FakeVaultPort(),
+                clockMs = { 10L },
+            )
+            withTimeout(2_000) {
+                while (bridge.subscriberCount == 0) delay(5)
+            }
+
+            store.sendMessage("Hi").join()
+            bridge.emit(threadId, AgentEvent.TextDelta(seq = 1L, text = "Partial answer"))
+            withTimeout(2_000) {
+                store.container.stateFlow.first { it.streamingText == "Partial answer" }
+            }
+
+            bridge.emit(threadId, AgentEvent.TurnInterrupted(seq = 2L))
+            val state = withTimeout(2_000) {
+                store.container.stateFlow.first { it.turnStatus == TurnStatus.INTERRUPTED && it.transcript.size == 2 }
+            }
+
+            assertEquals("", state.streamingText)
+            assertEquals(TranscriptKind.ASSISTANT, state.transcript[1].kind)
+            assertTrue(state.transcript[1].contentJson.contains("Partial answer"))
+        } finally {
+            storeScope.cancel()
+        }
+    }
+
+    @Test
+    fun `reconcileStartup sweeps orphans, reconciles stale turns, and gates sendMessage`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val repo = InMemorySessionRepository(reconcileCount = 2)
+        val wsId = WorkspaceId("ws-1")
+        val threadId = ThreadId("th-gate")
+        repo.saveWorkspace(Workspace(wsId, "repo", "/root/repo", createdAtEpochMs = 1L))
+        repo.saveThread(Thread(threadId, wsId, "Test", HarnessId.CLAUDE_CODE, "claude-sonnet", TurnStatus.IDLE, 1L))
+
+        val runtime = FakeRuntimePort(sweepGate = gate)
+        val bridge = FakeBridgePort()
+        val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val coordinator = SessionCoordinator(
+                appScope = storeScope,
+                runtimePort = runtime,
+                bridgePort = bridge,
+                sessionRepository = repo,
+                credentialVault = FakeVaultPort(),
+            )
+            coordinator.launchStartupReconciliation()
+            val store = coordinator.storeFor(threadId)
+            val sendJob = store.sendMessage("Wait for startup")
+
+            delay(50)
+            assertTrue(bridge.lastStartRequest == null)
+
+            gate.complete(Unit)
+            sendJob.join()
+            assertTrue(runtime.orphanSwept)
+            assertTrue(bridge.lastStartRequest != null)
         } finally {
             storeScope.cancel()
         }
     }
 }
 
-private class FakeRuntimePort : GuestRuntimePort {
+private class FakeRuntimePort(
+    private val failEnsureReady: Boolean = false,
+    private val sweepGate: CompletableDeferred<Unit>? = null,
+) : GuestRuntimePort {
+    var orphanSwept = false
     override val runtimeState: StateFlow<RuntimeState> = MutableStateFlow(RuntimeState.Uninitialized)
     override val batteryOptimizationRecommended: Flow<Unit> = emptyFlow()
-    override suspend fun ensureReady(): Result<BridgeEndpoint> = Result.success(BridgeEndpoint(port = 4000, bearerToken = "b"))
+
+    override suspend fun ensureReady(): Result<BridgeEndpoint> =
+        if (failEnsureReady) {
+            Result.failure(IllegalStateException("proot failed"))
+        } else {
+            Result.success(BridgeEndpoint(port = 4000, bearerToken = "b"))
+        }
+
     override suspend fun stop() {}
-    override suspend fun runOrphanSweep() {}
-    override suspend fun prepareOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<String> = Result.success("/tmp")
+    override suspend fun runOrphanSweep() {
+        sweepGate?.await()
+        orphanSwept = true
+    }
+
+    override suspend fun prepareOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<String> =
+        Result.success("/var/lib/agentcore/accounts/${harnessId.value}/${accountId.value}")
 }
 
 private class FakeBridgePort : AgentBridgePort {
+    var lastStartRequest: StartTurnRequest? = null
     private val _events = MutableSharedFlow<BridgeEventEnvelope>(extraBufferCapacity = 32)
     override val events: Flow<BridgeEventEnvelope> = _events
     val subscriberCount: Int get() = _events.subscriptionCount.value
@@ -120,7 +288,10 @@ private class FakeBridgePort : AgentBridgePort {
     override suspend fun health(): Result<Boolean> = Result.success(true)
     override suspend fun listHarnesses(): Result<List<HarnessDescriptor>> = Result.success(emptyList())
     override suspend fun listModels(harnessId: HarnessId): Result<List<String>> = Result.success(emptyList())
-    override suspend fun startTurn(request: StartTurnRequest): Result<TurnId> = Result.success(TurnId("t-1"))
+    override suspend fun startTurn(request: StartTurnRequest): Result<TurnId> {
+        lastStartRequest = request
+        return Result.success(TurnId("t-1"))
+    }
     override suspend fun steerTurn(threadId: ThreadId, message: String): Result<Unit> = Result.success(Unit)
     override suspend fun interruptTurn(threadId: ThreadId): Result<Unit> = Result.success(Unit)
     override suspend fun respondInput(threadId: ThreadId, requestId: RequestId, responseJson: String): Result<Unit> = Result.success(Unit)
@@ -130,14 +301,27 @@ private class FakeVaultPort : CredentialVaultPort {
     override suspend fun storeApiKey(accountId: AccountId, apiKey: String) {}
     override suspend fun getApiKey(accountId: AccountId): String? = null
     override suspend fun deleteApiKey(accountId: AccountId) {}
-    override suspend fun buildTurnEnv(account: Account): Map<String, String> = emptyMap()
+    override suspend fun resolveTurnEnv(
+        account: Account,
+        prepareOAuthDir: suspend (HarnessId, AccountId) -> Result<String>,
+    ): Result<Map<String, String>> =
+        if (account.authKind == AuthKind.OAUTH) {
+            prepareOAuthDir(account.harnessId, account.id).map { dir ->
+                mapOf("CLAUDE_CONFIG_DIR" to dir)
+            }
+        } else {
+            Result.success(emptyMap())
+        }
 }
 
-private class InMemorySessionRepository : SessionRepository {
+private class InMemorySessionRepository(
+    private val reconcileCount: Int = 0,
+) : SessionRepository {
     private val workspaces = mutableMapOf<WorkspaceId, Workspace>()
     private val threads = mutableMapOf<ThreadId, MutableStateFlow<Thread?>>()
     private val transcripts = mutableMapOf<ThreadId, MutableStateFlow<List<TranscriptItem>>>()
     private val refs = mutableMapOf<Pair<ThreadId, HarnessId>, ProviderSessionRef>()
+    private val accounts = mutableListOf<Account>()
 
     override fun observeWorkspaces(): Flow<List<Workspace>> = emptyFlow()
     override fun observeThreads(workspaceId: WorkspaceId): Flow<List<Thread>> = emptyFlow()
@@ -171,7 +355,8 @@ private class InMemorySessionRepository : SessionRepository {
     }
     override suspend fun savePendingInput(input: PendingInput) {}
     override suspend fun updatePendingInputStatus(requestId: RequestId, status: PendingInputStatus) {}
-    override suspend fun getDefaultAccount(harnessId: HarnessId): Account? = null
-    override suspend fun saveAccount(account: Account) {}
-    override suspend fun reconcileInterruptedOnStartup(): Int = 0
+    override suspend fun getDefaultAccount(harnessId: HarnessId): Account? =
+        accounts.firstOrNull { it.harnessId == harnessId && it.isDefault }
+    override suspend fun saveAccount(account: Account) { accounts.add(account) }
+    override suspend fun reconcileInterruptedOnStartup(): Int = reconcileCount
 }

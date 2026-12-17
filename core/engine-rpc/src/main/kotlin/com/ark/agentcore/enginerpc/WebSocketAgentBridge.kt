@@ -32,8 +32,13 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.koin.dsl.module
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+val engineRpcModule = module {
+    single<AgentBridgePort> { WebSocketAgentBridge() }
+}
 
 internal class WebSocketAgentBridge(
     private val client: OkHttpClient = OkHttpClient(),
@@ -219,15 +224,18 @@ internal class WebSocketAgentBridge(
         threadId: ThreadId,
         requestId: RequestId,
         responseJson: String,
-    ): Result<Unit> =
-        rpcCall(
+    ): Result<Unit> {
+        val answers = runCatching { json.parseToJsonElement(responseJson) }
+            .getOrElse { return Result.failure(it) }
+        return rpcCall(
             "session.respondInput",
             buildJsonObject {
                 put("threadId", threadId.value)
                 put("requestId", requestId.value)
-                put("answers", json.parseToJsonElement(responseJson))
+                put("answers", answers)
             },
         ).map { }
+    }
 
     private suspend fun rpcCall(method: String, params: JsonElement): Result<JsonElement> {
         val ws = webSocket ?: return Result.failure(IllegalStateException("Not connected to bridge"))

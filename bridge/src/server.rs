@@ -3,7 +3,6 @@ use crate::protocol::{
     SessionInputRequestedParams, SessionInterruptParams, SessionRespondInputParams,
     SessionRunParams, SessionSteerParams,
 };
-use crate::registry::{build_harnesses, find_harness};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -14,8 +13,28 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-use zeron_harness::{CancellationToken, Harness, RunControls, SteerMessage, TurnControl};
-use zeron_proto::{AccessMode, RunRequest, SandboxLevel, UserInputAnswer, UserInputQuestion};
+use zeron_harness::{
+    CancellationToken, ClaudeHarness, CodexHarness, CursorHarness, Harness, MuseHarness,
+    OmpHarness, OpencodeHarness, PiHarness, RunControls, SteerMessage, TurnControl,
+};
+use zeron_proto::{AccessMode, HarnessId, RunRequest, SandboxLevel, UserInputAnswer, UserInputQuestion};
+
+fn build_harnesses() -> Vec<Arc<dyn Harness>> {
+    vec![
+        Arc::new(ClaudeHarness::default()),
+        Arc::new(CodexHarness::default()),
+        Arc::new(CursorHarness::default()),
+        Arc::new(OpencodeHarness::default()),
+        Arc::new(PiHarness::default()),
+        Arc::new(MuseHarness::default()),
+        Arc::new(OmpHarness::default()),
+    ]
+}
+
+fn find_harness<'a>(harnesses: &'a [Arc<dyn Harness>], slug: &str) -> Option<&'a Arc<dyn Harness>> {
+    let target = HarnessId::from_slug(slug)?;
+    harnesses.iter().find(|h| h.id() == target)
+}
 
 struct ActiveSession {
     steering: mpsc::Sender<SteerMessage>,
@@ -347,4 +366,69 @@ async fn start_session_run(
     });
 
     JsonRpcResponse::ok(id, json!({ "turnId": turn_id }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_harness_matches_canonical_slugs_only() {
+        let harnesses = build_harnesses();
+        assert!(find_harness(&harnesses, "claude-code").is_some());
+        assert!(find_harness(&harnesses, "codex").is_some());
+        assert!(find_harness(&harnesses, "claude").is_none());
+        assert!(find_harness(&harnesses, "gemini").is_none());
+    }
+
+    #[tokio::test]
+    async fn dispatch_health_and_harness_list() {
+        let state = BridgeState::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let health = dispatch_text(r#"{"jsonrpc":"2.0","id":1,"method":"bridge.health","params":{}}"#, &state, &tx)
+            .await
+            .unwrap();
+        let health_val: Value = serde_json::from_str(&health).unwrap();
+        assert_eq!(health_val["result"]["ok"], json!(true));
+
+        let list = dispatch_text(r#"{"jsonrpc":"2.0","id":2,"method":"harness.list","params":{}}"#, &state, &tx)
+            .await
+            .unwrap();
+        let list_val: Value = serde_json::from_str(&list).unwrap();
+        let arr = list_val["result"]["harnesses"].as_array().unwrap();
+        assert_eq!(arr.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn respond_input_delivers_answer_through_pending_map() {
+        let state = BridgeState::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (ans_tx, ans_rx) = oneshot::channel();
+        let (steer_tx, _steer_rx) = mpsc::channel(1);
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::from([(
+            "req-1".to_string(),
+            ans_tx,
+        )])));
+        state.sessions.lock().await.insert(
+            "th-1".to_string(),
+            ActiveSession {
+                steering: steer_tx,
+                interrupt: CancellationToken::new(),
+                pending_inputs: pending,
+            },
+        );
+
+        let resp = dispatch_text(
+            r#"{"jsonrpc":"2.0","id":3,"method":"session.respondInput","params":{"threadId":"th-1","requestId":"req-1","answers":[]}}"#,
+            &state,
+            &tx,
+        )
+        .await
+        .unwrap();
+        let val: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(val["result"]["ok"], json!(true));
+        let delivered = ans_rx.await.unwrap();
+        assert!(delivered.is_empty());
+    }
 }

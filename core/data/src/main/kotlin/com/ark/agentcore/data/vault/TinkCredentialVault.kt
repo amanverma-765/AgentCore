@@ -10,6 +10,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.ark.agentcore.domain.model.Account
 import com.ark.agentcore.domain.model.AccountId
 import com.ark.agentcore.domain.model.AuthKind
+import com.ark.agentcore.domain.model.HarnessId
 import com.ark.agentcore.domain.port.CredentialVaultPort
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.KeyTemplates
@@ -61,34 +62,38 @@ internal class TinkCredentialVault(
         }
     }
 
-    override suspend fun buildTurnEnv(account: Account): Map<String, String> =
-        buildTurnEnvFor(account) { getApiKey(account.id) }
+    override suspend fun resolveTurnEnv(
+        account: Account,
+        prepareOAuthDir: suspend (HarnessId, AccountId) -> Result<String>,
+    ): Result<Map<String, String>> =
+        resolveTurnEnvFor(account, prepareOAuthDir) { getApiKey(account.id) }
 
     private fun keyFor(accountId: AccountId) = stringPreferencesKey("api_key_${accountId.value}")
 
     companion object {
-        internal suspend fun buildTurnEnvFor(
+        internal suspend fun resolveTurnEnvFor(
             account: Account,
+            prepareOAuthDir: suspend (HarnessId, AccountId) -> Result<String>,
             apiKeyProvider: suspend () -> String?,
-        ): Map<String, String> {
-            return when (account.authKind) {
-                AuthKind.OAUTH -> {
-                    val dir = account.guestProfilePath ?: return emptyMap()
-                    when (account.harnessId.value) {
-                        "claude-code" -> mapOf("CLAUDE_CONFIG_DIR" to dir)
-                        "codex" -> mapOf("CODEX_HOME" to dir)
-                        else -> mapOf("XDG_DATA_HOME" to dir)
-                    }
+        ): Result<Map<String, String>> = when (account.authKind) {
+            AuthKind.OAUTH -> {
+                val dir = account.guestProfilePath
+                    ?: prepareOAuthDir(account.harnessId, account.id).getOrElse { return Result.failure(it) }
+                val envVar = when (account.harnessId) {
+                    HarnessId.CLAUDE_CODE -> "CLAUDE_CONFIG_DIR"
+                    HarnessId.CODEX -> "CODEX_HOME"
+                    else -> "XDG_DATA_HOME"
                 }
-                AuthKind.API_KEY -> {
-                    val key = apiKeyProvider() ?: return emptyMap()
-                    when (account.harnessId.value) {
-                        "claude-code" -> mapOf("ANTHROPIC_API_KEY" to key)
-                        "codex" -> mapOf("OPENAI_API_KEY" to key)
-                        "gemini" -> mapOf("GEMINI_API_KEY" to key)
-                        else -> mapOf("AGENTCORE_API_KEY" to key)
-                    }
+                Result.success(mapOf(envVar to dir))
+            }
+            AuthKind.API_KEY -> {
+                val key = apiKeyProvider() ?: return Result.success(emptyMap())
+                val envVar = when (account.harnessId) {
+                    HarnessId.CLAUDE_CODE -> "ANTHROPIC_API_KEY"
+                    HarnessId.CODEX -> "OPENAI_API_KEY"
+                    else -> "AGENTCORE_API_KEY"
                 }
+                Result.success(mapOf(envVar to key))
             }
         }
     }

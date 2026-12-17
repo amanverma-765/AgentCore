@@ -73,5 +73,8 @@ interface CredentialVaultPort {
     suspend fun storeApiKey(accountId: AccountId, apiKey: String)
     suspend fun getApiKey(accountId: AccountId): String?
     suspend fun deleteApiKey(accountId: AccountId)
-    suspend fun buildTurnEnv(account: Account): Map<String, String>
+    suspend fun resolveTurnEnv(
+        account: Account,
+        prepareOAuthDir: suspend (HarnessId, AccountId) -> Result<String>,
+    ): Result<Map<String, String>>
 }

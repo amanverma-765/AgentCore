@@ -1,6 +1,6 @@
 # AgentCore Setup, Architecture & Process Guide
 
-This document is the end-to-end technical reference for setting up, building, testing, and operating **AgentCore**'s on-device Android backend.
+This document is the single source of truth for setting up, building, testing, and operating **AgentCore**'s on-device Android backend.
 
 ---
 
@@ -13,11 +13,16 @@ AgentCore uses shallow `git submodule` pins for its two external source dependen
 | `third_party/prootkit` | `amanverma-765/prootkit` | Android `:prootkit` & `:prootkit-terminal` Gradle library modules (PRoot binary, PTY JNI, `RootfsProvisioner`, `ProotForegroundService`, `ProotWakeGuard`, `ProotOrphanSweeper`) |
 | `third_party/zeron` | `zeronsh/zeron` | Pure-Rust `zeron-harness` and `zeron-proto` crates used by `agentcore-bridge` |
 
-### Fresh Clone
+### Prerequisites & Clone
+
+- **JDK 11+** & **Android SDK** (`compileSdk = 37`, `minSdk = 29`, NDK `29.0.13113456` for `:prootkit`)
+- **Rust toolchain** (edition 2024, tested with `rustc 1.100.1`; optional `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` targets for device builds)
 
 ```bash
 git clone --recurse-submodules https://github.com/amanverma-765/AgentCore.git
 cd AgentCore
+# If already cloned without submodules:
+git submodule update --init --recursive --depth 1
 ```
 
 ### Gradle & Build Configuration Notes
@@ -28,28 +33,30 @@ cd AgentCore
 
 ---
 
-## 2. Module Boundaries & Dependency Injection (Koin 4.x)
+## 2. Module Seams & Dependency Injection (Koin 4.x)
 
-All implementation classes inside `:core:*` are `internal`. Each module exposes a single public Koin `Module`:
+All implementation classes inside `:core:*` are `internal`. Each implementation module exposes a single public Koin `Module`:
 
 | Module | Public Entrypoint | Key Types |
 |---|---|---|
-| `:core:domain` | `domainModule` | `StartTurnUseCase`, `ReconcileStartupUseCase`, `DispatcherProvider`, `ApplicationScope`, `GuestRuntimePort`, `AgentBridgePort`, `SessionRepository`, `CredentialVaultPort` |
-| `:core:mvi` | `mviModule` | `RuntimeStore` (`OrbitRuntimeStore`), `SessionStore` (`OrbitSessionStore`), `SessionCoordinator` |
+| `:core:domain` | — (pure models & ports) | `HarnessId`, `AgentEvent`, `DispatcherProvider`, `GuestRuntimePort`, `AgentBridgePort`, `SessionRepository`, `CredentialVaultPort` |
+| `:core:mvi` | `mviModule` | `SessionCoordinator`, `SessionStore` (`OrbitSessionStore`) |
 | `:core:engine-rpc` | `engineRpcModule` | `WebSocketAgentBridge`, `AgentEventMapper` |
-| `:core:proot` | `prootModule` | `ProotGuestRuntime`, `ProotRuntimeConfig` |
+| `:core:proot` | `prootModule` | `ProotGuestRuntime`, `GuestRuntimeAdapter`, `ProotRuntimeConfig` |
 | `:core:data` | `dataModule` | `AgentCoreDatabase`, `RoomSessionRepository`, `TinkCredentialVault` |
-| `:app` | `appModule`, `AgentCoreApp` | `DefaultDispatcherProvider`, `ApplicationScope` (`SupervisorJob`), `ProotRuntimeConfig` (`RootfsSource.PerAbi`) |
+| `:app` | `appModule`, `AgentCoreApp` | `DefaultDispatcherProvider`, `CoroutineScope(named("app"))`, `ProotRuntimeConfig` (`RootfsSource.PerAbi`) |
+
+> **UI Status**: `MainActivity.kt` is currently the Compose template placeholder; the UI layer is not yet wired to `SessionCoordinator`.
 
 ### Thread Lifecycle & `SessionCoordinator`
 
-`SessionCoordinator` is a Koin `single` backed by `ApplicationScope` (`SupervisorJob() + Dispatchers.Default`). Calling `sessionCoordinator.storeFor(threadId)` returns a long-lived `SessionStore` (Orbit `ContainerHost<SessionMviState, SessionSideEffect>`) so switching threads or rotating/recreating an `Activity` never cancels an active agent turn or WebSocket stream.
+`SessionCoordinator` is a Koin `single` backed by the application `CoroutineScope(named("app"))` (`SupervisorJob() + Dispatchers.Default`). Calling `sessionCoordinator.storeFor(threadId)` returns a long-lived `SessionStore` (Orbit `ContainerHost<SessionMviState, SessionSideEffect>`) so switching threads or rotating/recreating an `Activity` never cancels an active agent turn or WebSocket stream. `SessionCoordinator` owns turn execution, Room `TurnStatus` transitions, partial-text preservation on interruption/failure, and startup reconciliation gating.
 
 ---
 
 ## 3. `agentcore-bridge` (Rust Daemon) & Wire Protocol
 
-`bridge/` is a standalone Cargo package (`edition = "2024"`) that compiles into a static Linux binary (`libagentcore_bridge.so` in `jniLibs/`).
+`bridge/` is a standalone Cargo package (`edition = "2024"`) that compiles into a static Linux binary (`libagentcore_bridge.so` in `jniLibs/`). It registers seven canonical `zeron_harness` harnesses: `claude-code`, `codex`, `cursor`, `opencode`, `pi`, `muse`, and `omp`.
 
 ### Runtime Execution Model
 
@@ -63,16 +70,16 @@ All implementation classes inside `:core:*` are `internal`. Each module exposes 
 
 **Client → Bridge Requests:**
 - `bridge.health` → `{ "ok": true }`
-- `harness.list` → `{ "harnesses": [{ "id", "name", "installed", "supportsSteering", "supportsPlan" }] }`
+- `harness.list` → `{ "harnesses": [{ "id", "name", "installed", "supportsSteering", "supportsPlan" }] }` (`WebSocketAgentBridge` maps capabilities `STREAMING`, `STEER`, `PLANNING`)
 - `harness.models` (`{ "harnessId" }`) → `{ "models": [...] }`
 - `session.run` (`{ "threadId", "harnessId", "model", "prompt", "workingDir", "providerSessionId?", "env" }`) → `{ "turnId" }`
 - `session.steer` (`{ "threadId", "message" }`) → `{ "ok": true }`
 - `session.interrupt` (`{ "threadId" }`) → `{ "ok": true }`
-- `session.respondInput` (`{ "threadId", "requestId", "answers" }`) → `{ "ok": true }`
+- `session.respondInput` (alias `session.respond_input`; `{ "threadId", "requestId", "answers" }`) → `{ "ok": true }`
 
 **Bridge → Client Server Notifications:**
-- `session.event` (`{ "threadId", "seq", "event": <zeron_proto::AgentEvent>, "providerMeta"? }`)
-- `session.input_requested` (`{ "threadId", "requestId", "questions" }`)
+- `session.event` (`{ "threadId", "seq", "event": <zeron_proto::AgentEvent>, "providerMeta"? }`) — `providerMeta` is currently emitted as `null`; bridge `seq` is a global monotonic counter, while Room assigns the authoritative per-thread `seq` transactionally on append. `ToolResult.output` is plain text on the wire and serialized as a JSON string by `AgentEventMapper`.
+- `session.input_requested` (`{ "threadId", "requestId", "questions" }`) — `bridge/src/server.rs` inserts the `oneshot` sender into `pending_inputs` synchronously before sending the notification so immediate `session.respondInput` replies never race.
 
 `agentcore-bridge` holds only active in-memory `TurnControl`, `CancellationToken`, `mpsc::Sender<SteerMessage>`, and pending `oneshot::Sender<Vec<UserInputAnswer>>` channels. It is stateless across restarts; Room in `:core:data` is the single source of truth.
 
@@ -91,16 +98,18 @@ All implementation classes inside `:core:*` are `internal`. Each module exposes 
 
 ### Credential Storage (`TinkCredentialVault`)
 
-- **API Keys**: Encrypted via Android Keystore-backed Tink `AES256_GCM` (`AndroidKeysetManager`) and stored in `DataStore<Preferences>` (`agentcore_credentials`). Injected per turn via `session.run.env` (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`).
-- **OAuth Accounts**: Isolated per-account guest directories created by `ProotGuestRuntime.prepareOAuthProfileDir` at `/var/lib/agentcore/accounts/<harness>/<accountId>/` and passed per turn via `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `XDG_DATA_HOME`.
+`TinkCredentialVault.resolveTurnEnv` owns both auth paths behind `CredentialVaultPort`:
+
+- **API Keys**: Encrypted via Android Keystore-backed Tink `AES256_GCM` (`AndroidKeysetManager`) and stored in `DataStore<Preferences>` (`agentcore_credentials`). Injected per turn via `session.run.env` (`ANTHROPIC_API_KEY` for `claude-code`, `OPENAI_API_KEY` for `codex`, and `AGENTCORE_API_KEY` for other harnesses).
+- **OAuth Accounts**: Isolated per-account guest directories created via the `GuestRuntimePort.prepareOAuthProfileDir` adapter at `/var/lib/agentcore/accounts/<harness>/<accountId>/` and passed per turn via `CLAUDE_CONFIG_DIR` (`claude-code`), `CODEX_HOME` (`codex`), or `XDG_DATA_HOME` (others).
 
 ---
 
 ## 5. Crash, OOM, and Doze Recovery
 
-- **Bridge Restart Backoff & Mid-Session Disconnect**: `ProotGuestRuntime.startBridgeWithBackoff` retries bridge startup up to `maxBridgeRestarts` (default `3`) with exponential backoff (`500ms`, `1000ms`, ...). If the WebSocket drops unexpectedly mid-turn, `WebSocketAgentBridge` emits `AgentEvent.TurnInterrupted` for active threads so `SessionStore` reconciles `RUNNING → INTERRUPTED` in Room immediately.
-- **Foreground Service & WakeLock**: `ProotEngine.sessions.autoManageForegroundService = true` reuses `:prootkit`'s `ProotForegroundService`, paired with `ProotWakeGuard` (`PARTIAL_WAKE_LOCK` + `WifiLock`). If battery-optimization exemption is missing, `ProotGuestRuntime` emits `RuntimeSideEffect.BatteryOptimizationRecommended`.
-- **Startup Reconciliation**: `AgentCoreApp.onCreate` invokes `ReconcileStartupUseCase` on `ApplicationScope`, which:
+- **Bridge Restart Backoff & Mid-Session Disconnect**: `ProotGuestRuntime` (backed by its `GuestRuntimeAdapter` seam) retries bridge startup up to `maxBridgeRestarts` (default `3`) with exponential backoff (`500ms`, `1000ms`, ...). If the WebSocket drops unexpectedly mid-turn, `WebSocketAgentBridge` emits `AgentEvent.TurnInterrupted` for active threads so `OrbitSessionStore` flushes any partial streamed text and reconciles `RUNNING → INTERRUPTED` in Room immediately.
+- **Foreground Service & WakeLock**: `ProotEngine.sessions.autoManageForegroundService = true` reuses `:prootkit`'s `ProotForegroundService`, paired with `ProotWakeGuard` (`PARTIAL_WAKE_LOCK` + `WifiLock`). If battery-optimization exemption is missing, `ProotGuestRuntime` emits `batteryOptimizationRecommended`.
+- **Startup Reconciliation**: `AgentCoreApp.onCreate` triggers `SessionCoordinator.launchStartupReconciliation()`, which gates any new `sendMessage` until it:
   1. Calls `ProotOrphanSweeper.sweep()` to clean up orphaned PRoot/bridge processes from a previous crash/OOM.
   2. Marks any stale `threads` with `turnStatus == 'RUNNING'` as `'INTERRUPTED'` and expires any `'PENDING'` rows in `pending_inputs` (`'EXPIRED'`).
 
@@ -115,7 +124,7 @@ All implementation classes inside `:core:*` are `internal`. Each module exposes 
 cargo test --manifest-path bridge/Cargo.toml
 
 # 2. All Kotlin/Android unit tests + Debug APK
-./gradlew :core:domain:test :core:mvi:test :core:engine-rpc:test :core:proot:testDebugUnitTest :core:data:testDebugUnitTest :app:assembleDebug
+./gradlew :core:domain:test :core:mvi:test :core:engine-rpc:test :core:proot:testDebugUnitTest :core:data:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
 ```
 
 ### Cross-Compiling `agentcore-bridge` for Android
@@ -138,4 +147,4 @@ Outputs:
 
 Outputs per ABI (`arm64-v8a`, `x86_64`):
 - `dist/rootfs/agentcore-ubuntu-24.04-<abi>.tar.gz`
-- `dist/rootfs/manifest-<abi>.json` (`RootfsManifest` consumed by `RootfsSource.Remote` in `AppModule.kt`)
+- `dist/rootfs/manifest-<abi>.json` (`RootfsManifest` wrapped by `RootfsSource.PerAbi` / `RootfsSource.Remote` in `AppModule.kt`)

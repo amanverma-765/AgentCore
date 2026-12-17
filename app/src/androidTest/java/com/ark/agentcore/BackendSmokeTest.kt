@@ -12,8 +12,6 @@ import com.ark.agentcore.domain.port.AgentBridgePort
 import com.ark.agentcore.domain.port.CredentialVaultPort
 import com.ark.agentcore.domain.port.GuestRuntimePort
 import com.ark.agentcore.domain.port.SessionRepository
-import com.ark.agentcore.domain.usecase.ReconcileStartupUseCase
-import com.ark.agentcore.mvi.runtime.RuntimeStore
 import com.ark.agentcore.mvi.session.SessionCoordinator
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -32,9 +30,7 @@ class BackendSmokeTest {
         assertNotNull(koin.get<AgentBridgePort>())
         assertNotNull(koin.get<SessionRepository>())
         assertNotNull(koin.get<CredentialVaultPort>())
-        assertNotNull(koin.get<RuntimeStore>())
         assertNotNull(koin.get<SessionCoordinator>())
-        assertNotNull(koin.get<ReconcileStartupUseCase>())
     }
 
     @Test
@@ -51,9 +47,9 @@ class BackendSmokeTest {
         val wsId = WorkspaceId("smoke-ws-1")
         val threadId = ThreadId("smoke-th-1")
         repo.saveWorkspace(Workspace(wsId, "smoke", "/workspace/smoke", createdAtEpochMs = 1L))
-        repo.saveThread(Thread(threadId, wsId, "Smoke", HarnessId("claude-code"), "claude-sonnet-4-5", TurnStatus.RUNNING, 1L))
+        repo.saveThread(Thread(threadId, wsId, "Smoke", HarnessId.CLAUDE_CODE, "claude-sonnet-4-5", TurnStatus.RUNNING, 1L))
 
-        val reconciled = koin.get<ReconcileStartupUseCase>()()
+        val reconciled = koin.get<SessionCoordinator>().reconcileStartup()
         assertEquals(1, reconciled)
         assertEquals(TurnStatus.INTERRUPTED, repo.getThread(threadId)?.turnStatus)
     }

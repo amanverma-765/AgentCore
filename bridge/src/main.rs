@@ -1,5 +1,4 @@
 mod protocol;
-mod registry;
 mod server;
 
 use std::net::SocketAddr;

@@ -7,7 +7,17 @@ value class WorkspaceId(val value: String)
 value class ThreadId(val value: String)
 
 @JvmInline
-value class HarnessId(val value: String)
+value class HarnessId(val value: String) {
+    companion object {
+        val CLAUDE_CODE = HarnessId("claude-code")
+        val CODEX = HarnessId("codex")
+        val CURSOR = HarnessId("cursor")
+        val OPENCODE = HarnessId("opencode")
+        val PI = HarnessId("pi")
+        val MUSE = HarnessId("muse")
+        val OMP = HarnessId("omp")
+    }
+}
 
 @JvmInline
 value class AccountId(val value: String)
