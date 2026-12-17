@@ -1,0 +1,6 @@
+[submodule "third_party/prootkit"]
+	path = third_party/prootkit
+	url = https://github.com/amanverma-765/prootkit.git
+[submodule "third_party/zeron"]
+	path = third_party/zeron
+	url = https://github.com/zeronsh/zeron.git
