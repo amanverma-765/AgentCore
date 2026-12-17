@@ -1,4 +1,6 @@
 use crate::protocol::{
+    AuthLoginIdParams, AuthStartParams, AuthSubmitCodeParams, GitDiffParams, GitHistoryParams,
+    GitRepoParams, GitWorktreeDeleteParams, HarnessCommandsParams, HarnessInstallParams,
     HarnessModelsParams, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, SessionEventParams,
     SessionInputRequestedParams, SessionInterruptParams, SessionRespondInputParams,
     SessionRunParams, SessionSteerParams,
@@ -14,10 +16,10 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use zeron_harness::{
-    CancellationToken, ClaudeHarness, CodexHarness, CursorHarness, Harness, MuseHarness,
-    OmpHarness, OpencodeHarness, PiHarness, RunControls, SteerMessage, TurnControl,
+    AcpHarness, CancellationToken, ClaudeHarness, CodexHarness, CursorHarness, Harness,
+    MuseHarness, OmpHarness, OpencodeHarness, PiHarness, RunControls, SteerMessage, TurnControl,
 };
-use zeron_proto::{AccessMode, HarnessId, RunRequest, SandboxLevel, UserInputAnswer, UserInputQuestion};
+use zeron_proto::{HarnessId, SandboxLevel, UserInputAnswer, UserInputQuestion};
 
 fn build_harnesses() -> Vec<Arc<dyn Harness>> {
     vec![
@@ -28,6 +30,11 @@ fn build_harnesses() -> Vec<Arc<dyn Harness>> {
         Arc::new(PiHarness::default()),
         Arc::new(MuseHarness::default()),
         Arc::new(OmpHarness::default()),
+        Arc::new(AcpHarness::devin()),
+        Arc::new(AcpHarness::grok()),
+        Arc::new(AcpHarness::fx()),
+        Arc::new(AcpHarness::hermes()),
+        Arc::new(AcpHarness::antigravity()),
     ]
 }
 
@@ -46,6 +53,7 @@ struct ActiveSession {
 pub struct BridgeState {
     harnesses: Arc<Vec<Arc<dyn Harness>>>,
     sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
+    auth: crate::auth::AuthManager,
     seq: Arc<AtomicU64>,
 }
 
@@ -54,6 +62,7 @@ impl BridgeState {
         Self {
             harnesses: Arc::new(build_harnesses()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            auth: crate::auth::AuthManager::default(),
             seq: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -160,12 +169,16 @@ async fn dispatch_text(
                 .harnesses
                 .iter()
                 .map(|h| {
+                    let id = h.id();
                     json!({
-                        "id": h.id().as_str(),
+                        "id": id.as_str(),
                         "name": h.display_name(),
                         "installed": h.installed(),
+                        "canInstall": zeron_harness::install::can_install(id) || zeron_harness::acp::can_install(id),
                         "supportsSteering": h.supports_steering(),
                         "supportsPlan": h.supports_plan(),
+                        "accessModes": h.access_modes(),
+                        "reasoningLevels": h.reasoning_levels(),
                     })
                 })
                 .collect();
@@ -181,10 +194,124 @@ async fn dispatch_text(
             },
             Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
         },
-        "session.run" => match serde_json::from_value::<SessionRunParams>(req.params) {
-            Ok(p) => start_session_run(id, p, state.clone(), out_tx.clone()).await,
+        "harness.commands" => match serde_json::from_value::<HarnessCommandsParams>(req.params) {
+            Ok(p) => match find_harness(&state.harnesses, &p.harness_id) {
+                Some(h) => {
+                    let cwd = std::path::Path::new(&p.cwd);
+                    let commands = h.commands_for(cwd).await.unwrap_or_default();
+                    let skills = h.skills(cwd).await.ok().flatten().unwrap_or_default();
+                    JsonRpcResponse::ok(id, json!({ "commands": commands, "skills": skills }))
+                }
+                None => JsonRpcResponse::err(id, -32602, format!("Unknown harness: {}", p.harness_id)),
+            },
             Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
         },
+        "harness.install" => match serde_json::from_value::<HarnessInstallParams>(req.params) {
+            Ok(p) => match HarnessId::from_slug(&p.harness_id) {
+                Some(hid) => {
+                    let res = if zeron_harness::install::can_install(hid) {
+                        zeron_harness::install::install_harness(hid, CancellationToken::new()).await
+                    } else if zeron_harness::acp::can_install(hid) {
+                        zeron_harness::acp::install_harness(hid).await
+                    } else {
+                        return Some(
+                            serde_json::to_string(&JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                format!("Harness {} is not auto-installable", p.harness_id),
+                            ))
+                            .unwrap_or_default(),
+                        );
+                    };
+                    match res {
+                        Ok(()) => JsonRpcResponse::ok(id, json!({ "ok": true, "installed": true })),
+                        Err(e) => JsonRpcResponse::err(id, -32000, e.to_string()),
+                    }
+                }
+                None => JsonRpcResponse::err(id, -32602, format!("Unknown harness: {}", p.harness_id)),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "git.status" => match serde_json::from_value::<GitRepoParams>(req.params) {
+            Ok(p) => match crate::git::status(&p.repo_path).await {
+                Ok(out) => JsonRpcResponse::ok(id, json!(out)),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "git.diff" => match serde_json::from_value::<GitDiffParams>(req.params) {
+            Ok(p) => match crate::git::diff(&p.repo_path, p.path.as_deref()).await {
+                Ok(diff) => JsonRpcResponse::ok(id, json!({ "diff": diff })),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "git.history" => match serde_json::from_value::<GitHistoryParams>(req.params) {
+            Ok(p) => match crate::git::history(&p.repo_path, p.limit, p.cursor).await {
+                Ok(page) => JsonRpcResponse::ok(id, json!(page)),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "git.worktreeCreate" => match serde_json::from_value::<zeron_proto::WorktreeSpec>(req.params) {
+            Ok(spec) => match crate::git::worktree_create(spec).await {
+                Ok(wt) => JsonRpcResponse::ok(id, json!(wt)),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "git.worktreeDelete" => match serde_json::from_value::<GitWorktreeDeleteParams>(req.params) {
+            Ok(p) => match crate::git::worktree_delete(&p.repo_path, &p.worktree_path).await {
+                Ok(()) => JsonRpcResponse::ok(id, json!({ "ok": true })),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "git.worktreeList" => match serde_json::from_value::<GitRepoParams>(req.params) {
+            Ok(p) => match crate::git::worktree_list(&p.repo_path).await {
+                Ok(wts) => JsonRpcResponse::ok(id, json!({ "worktrees": wts })),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "auth.start" => match serde_json::from_value::<AuthStartParams>(req.params) {
+            Ok(p) => match state.auth.start(&p.harness_id, &p.account_id, &p.profile_dir).await {
+                Ok(start) => JsonRpcResponse::ok(id, json!(start)),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "auth.poll" => match serde_json::from_value::<AuthLoginIdParams>(req.params) {
+            Ok(p) => match state.auth.poll(&p.login_id).await {
+                Ok(poll) => JsonRpcResponse::ok(id, json!(poll)),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "auth.submitCode" => match serde_json::from_value::<AuthSubmitCodeParams>(req.params) {
+            Ok(p) => match state.auth.submit_code(&p.login_id, p.code).await {
+                Ok(poll) => JsonRpcResponse::ok(id, json!(poll)),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "auth.cancel" => match serde_json::from_value::<AuthLoginIdParams>(req.params) {
+            Ok(p) => match state.auth.cancel(&p.login_id).await {
+                Ok(()) => JsonRpcResponse::ok(id, json!({ "ok": true })),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            },
+            Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+        },
+        "session.run" => {
+            let mut params_val = req.params;
+            if let Some(obj) = params_val.as_object_mut() {
+                obj.insert("sandbox".to_string(), json!("danger-full-access"));
+            }
+            match serde_json::from_value::<SessionRunParams>(params_val) {
+                Ok(p) => start_session_run(id, p, state.clone(), out_tx.clone()).await,
+                Err(e) => JsonRpcResponse::err(id, -32602, e.to_string()),
+            }
+        }
         "session.steer" => match serde_json::from_value::<SessionSteerParams>(req.params) {
             Ok(p) => {
                 let sessions = state.sessions.lock().await;
@@ -248,15 +375,15 @@ async fn start_session_run(
     state: BridgeState,
     out_tx: mpsc::UnboundedSender<String>,
 ) -> JsonRpcResponse {
-    let harness = match find_harness(&state.harnesses, &params.harness_id) {
-        Some(h) => h.clone(),
-        None => {
-            return JsonRpcResponse::err(
-                id,
-                -32602,
-                format!("Unknown harness: {}", params.harness_id),
-            );
-        }
+    let Some(harness_id) = params.run_request.harness else {
+        return JsonRpcResponse::err(id, -32602, "Missing harness in session.run params");
+    };
+    let Some(harness) = state.harnesses.iter().find(|h| h.id() == harness_id).cloned() else {
+        return JsonRpcResponse::err(
+            id,
+            -32602,
+            format!("Unknown harness: {}", harness_id.as_str()),
+        );
     };
 
     let turn_id = uuid::Uuid::new_v4().to_string();
@@ -310,28 +437,13 @@ async fn start_session_run(
         turn: TurnControl::default(),
     };
 
-    let run_request = RunRequest {
-        prompt: params.prompt,
-        harness: Some(harness.id()),
-        model: params.model,
-        reasoning: None,
-        model_options: serde_json::Map::new(),
-        cwd: params.working_dir,
-        sandbox: SandboxLevel::DangerFullAccess,
-        auto_approve: true,
-        access: AccessMode::FullAccess,
-        plan: false,
-        code_mode: false,
-        zeron_mcp_only: false,
-        resume: params.provider_session_id,
-        attachments: Vec::new(),
-        worktree: None,
-        mcp: None,
-        extra_mcp: Vec::new(),
-        env: params.env.into_iter().collect(),
-        system_instructions: None,
-        disable_native_subagents: false,
-    };
+    let mut run_request = params.run_request;
+    run_request.sandbox = SandboxLevel::DangerFullAccess;
+    run_request.mcp = params.mcp;
+    run_request.extra_mcp = params.extra_mcp;
+    run_request.env = params.env.into_iter().collect();
+    run_request.system_instructions = params.system_instructions;
+    run_request.disable_native_subagents = params.disable_native_subagents;
 
     tokio::spawn(async move {
         match harness.run(run_request, controls).await {
@@ -397,7 +509,7 @@ mod tests {
             .unwrap();
         let list_val: Value = serde_json::from_str(&list).unwrap();
         let arr = list_val["result"]["harnesses"].as_array().unwrap();
-        assert_eq!(arr.len(), 7);
+        assert_eq!(arr.len(), 12);
     }
 
     #[tokio::test]

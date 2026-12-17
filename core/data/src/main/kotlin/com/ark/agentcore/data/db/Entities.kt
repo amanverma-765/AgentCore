@@ -11,6 +11,8 @@ internal data class WorkspaceEntity(
     val name: String,
     val guestPath: String,
     val gitRemote: String?,
+    val systemInstructions: String?,
+    val mcpServersJson: String,
     val createdAtEpochMs: Long,
 )
 
@@ -33,6 +35,10 @@ internal data class ThreadEntity(
     val activeHarnessId: String,
     val activeModel: String,
     val turnStatus: String,
+    val executionConfigJson: String,
+    val systemInstructions: String?,
+    val mcpServersJson: String?,
+    val worktreeJson: String?,
     val updatedAtEpochMs: Long,
 )
 
@@ -70,7 +76,6 @@ internal data class TranscriptItemEntity(
     @PrimaryKey val id: String,
     val threadId: String,
     val seq: Long,
-    val kind: String,
     val contentJson: String,
     val providerMetaJson: String?,
     val createdAtEpochMs: Long,
@@ -92,7 +97,7 @@ internal data class PendingInputEntity(
     @PrimaryKey val id: String,
     val threadId: String,
     val requestId: String,
-    val payloadJson: String,
+    val questionsJson: String,
     val status: String,
 )
 

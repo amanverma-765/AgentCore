@@ -15,7 +15,7 @@ val dataModule = module {
             androidContext(),
             AgentCoreDatabase::class.java,
             "agentcore.db",
-        ).build()
+        ).fallbackToDestructiveMigration(dropAllTables = true).build()
     }
     single<SessionRepository> { RoomSessionRepository(get()) }
     single<CredentialVaultPort> { TinkCredentialVault(androidContext()) }

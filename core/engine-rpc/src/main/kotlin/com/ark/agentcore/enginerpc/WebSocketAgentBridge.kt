@@ -1,25 +1,39 @@
 package com.ark.agentcore.enginerpc
 
+import com.ark.agentcore.domain.model.AccountId
 import com.ark.agentcore.domain.model.AgentEvent
+import com.ark.agentcore.domain.model.AgentLoginPoll
+import com.ark.agentcore.domain.model.AgentLoginStart
+import com.ark.agentcore.domain.model.ApprovalMode
 import com.ark.agentcore.domain.model.BridgeEndpoint
 import com.ark.agentcore.domain.model.BridgeEventEnvelope
-import com.ark.agentcore.domain.model.HarnessCapability
+import com.ark.agentcore.domain.model.GitHistoryPage
+import com.ark.agentcore.domain.model.GitStatusResult
+import com.ark.agentcore.domain.model.HarnessCommandsResult
 import com.ark.agentcore.domain.model.HarnessDescriptor
 import com.ark.agentcore.domain.model.HarnessId
+import com.ark.agentcore.domain.model.McpServerConfig
 import com.ark.agentcore.domain.model.RequestId
 import com.ark.agentcore.domain.model.StartTurnRequest
 import com.ark.agentcore.domain.model.ThreadId
 import com.ark.agentcore.domain.model.TurnId
+import com.ark.agentcore.domain.model.UserInputAnswer
+import com.ark.agentcore.domain.model.UserInputQuestion
+import com.ark.agentcore.domain.model.Worktree
+import com.ark.agentcore.domain.model.WorktreeSpec
 import com.ark.agentcore.domain.port.AgentBridgePort
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -139,27 +153,9 @@ internal class WebSocketAgentBridge(
 
     override suspend fun listHarnesses(): Result<List<HarnessDescriptor>> =
         rpcCall("harness.list", buildJsonObject {}).map { result ->
-            val arr = result.jsonObject["harnesses"]?.jsonArray ?: return@map emptyList()
-            arr.mapNotNull { el ->
-                val obj = el.jsonObject
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: id
-                val caps = buildSet {
-                    add(HarnessCapability.STREAMING)
-                    if (obj["supportsSteering"]?.jsonPrimitive?.booleanOrNull == true) {
-                        add(HarnessCapability.STEER)
-                    }
-                    if (obj["supportsPlan"]?.jsonPrimitive?.booleanOrNull == true) {
-                        add(HarnessCapability.PLANNING)
-                    }
-                }
-                HarnessDescriptor(
-                    id = HarnessId(id),
-                    name = name,
-                    capabilities = caps,
-                    models = emptyList(),
-                )
-            }
+            json.decodeFromJsonElement(HarnessListResponseDto.serializer(), result)
+                .harnesses
+                .map { it.toDomain() }
         }
 
     override suspend fun listModels(harnessId: HarnessId): Result<List<String>> =
@@ -174,15 +170,59 @@ internal class WebSocketAgentBridge(
             }
         }
 
+    override suspend fun listCommands(
+        harnessId: HarnessId,
+        workingDir: String,
+    ): Result<HarnessCommandsResult> =
+        rpcCall(
+            "harness.commands",
+            buildJsonObject {
+                put("harnessId", harnessId.value)
+                put("cwd", workingDir)
+            },
+        ).map { result ->
+            json.decodeFromJsonElement(HarnessCommandsResponseDto.serializer(), result).toDomain()
+        }
+
+    override suspend fun installHarness(harnessId: HarnessId): Result<Unit> =
+        rpcCall(
+            "harness.install",
+            buildJsonObject { put("harnessId", harnessId.value) },
+        ).map { }
+
     override suspend fun startTurn(request: StartTurnRequest): Result<TurnId> {
+        val cfg = request.executionConfig
         val params = buildJsonObject {
             put("threadId", request.threadId.value)
-            put("harnessId", request.harnessId.value)
+            put("harness", request.harnessId.value)
             put("model", request.model)
             put("prompt", request.prompt)
-            put("workingDir", request.workingDir)
+            put("cwd", request.workingDir)
+            put("sandbox", "danger-full-access")
+            put("plan", cfg.planMode)
+            put("access", cfg.approvalMode.wireValue)
+            put("autoApprove", cfg.approvalMode != ApprovalMode.SUPERVISED)
+            put("codeMode", cfg.codeMode)
+            put("zeronMcpOnly", cfg.zeronMcpOnly)
+            put("disableNativeSubagents", cfg.disableNativeSubagents)
+            cfg.reasoningLevel?.let { put("reasoning", it.wireValue) }
+            cfg.modelOptionsJson?.let { raw ->
+                runCatching { json.parseToJsonElement(raw) }.getOrNull()?.let { put("modelOptions", it) }
+            }
             if (request.providerSessionId != null) {
-                put("providerSessionId", request.providerSessionId)
+                put("resume", request.providerSessionId)
+            }
+            if (request.attachments.isNotEmpty()) {
+                put("attachments", buildJsonArray { request.attachments.forEach { add(it) } })
+            }
+            if (request.worktree != null) {
+                put("worktree", json.encodeToJsonElement(WorktreeSpec.serializer(), request.worktree!!))
+            }
+            if (request.systemInstructions != null) {
+                put("systemInstructions", request.systemInstructions)
+            }
+            if (request.mcpServers.isNotEmpty()) {
+                put("extraMcp", json.encodeToJsonElement(ListSerializer(McpServerConfig.serializer()), request.mcpServers))
             }
             put(
                 "env",
@@ -223,19 +263,114 @@ internal class WebSocketAgentBridge(
     override suspend fun respondInput(
         threadId: ThreadId,
         requestId: RequestId,
-        responseJson: String,
+        answers: List<UserInputAnswer>,
     ): Result<Unit> {
-        val answers = runCatching { json.parseToJsonElement(responseJson) }
-            .getOrElse { return Result.failure(it) }
+        val answersEl = json.encodeToJsonElement(ListSerializer(UserInputAnswer.serializer()), answers)
         return rpcCall(
             "session.respondInput",
             buildJsonObject {
                 put("threadId", threadId.value)
                 put("requestId", requestId.value)
-                put("answers", answers)
+                put("answers", answersEl)
             },
         ).map { }
     }
+
+    override suspend fun gitStatus(repoPath: String): Result<GitStatusResult> =
+        rpcCall("git.status", buildJsonObject { put("repoPath", repoPath) }).map { result ->
+            json.decodeFromJsonElement(GitStatusResult.serializer(), result)
+        }
+
+    override suspend fun gitDiff(repoPath: String, path: String?): Result<String> =
+        rpcCall(
+            "git.diff",
+            buildJsonObject {
+                put("repoPath", repoPath)
+                if (path != null) put("path", path)
+            },
+        ).map { result ->
+            result.jsonObject["diff"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        }
+
+    override suspend fun gitHistory(
+        repoPath: String,
+        limit: Int,
+        cursor: Int?,
+    ): Result<GitHistoryPage> =
+        rpcCall(
+            "git.history",
+            buildJsonObject {
+                put("repoPath", repoPath)
+                put("limit", limit)
+                if (cursor != null) put("cursor", cursor)
+            },
+        ).map { result ->
+            json.decodeFromJsonElement(GitHistoryPage.serializer(), result)
+        }
+
+    override suspend fun worktreeCreate(spec: WorktreeSpec): Result<Worktree> =
+        rpcCall(
+            "git.worktreeCreate",
+            json.encodeToJsonElement(WorktreeSpec.serializer(), spec),
+        ).map { result ->
+            json.decodeFromJsonElement(Worktree.serializer(), result)
+        }
+
+    override suspend fun worktreeDelete(repoPath: String, worktreePath: String): Result<Unit> =
+        rpcCall(
+            "git.worktreeDelete",
+            buildJsonObject {
+                put("repoPath", repoPath)
+                put("worktreePath", worktreePath)
+            },
+        ).map { }
+
+    override suspend fun worktreeList(repoPath: String): Result<List<Worktree>> =
+        rpcCall("git.worktreeList", buildJsonObject { put("repoPath", repoPath) }).map { result ->
+            val arr = result.jsonObject["worktrees"] ?: return@map emptyList()
+            json.decodeFromJsonElement(ListSerializer(Worktree.serializer()), arr)
+        }
+
+    override suspend fun authStart(
+        harnessId: HarnessId,
+        accountId: AccountId,
+        profileDir: String,
+    ): Result<AgentLoginStart> =
+        rpcCall(
+            "auth.start",
+            buildJsonObject {
+                put("harnessId", harnessId.value)
+                put("accountId", accountId.value)
+                put("profileDir", profileDir)
+            },
+        ).map { result ->
+            json.decodeFromJsonElement(AgentLoginStart.serializer(), result)
+        }
+
+    override suspend fun authPoll(loginId: String): Result<AgentLoginPoll> =
+        rpcCall(
+            "auth.poll",
+            buildJsonObject { put("loginId", loginId) },
+        ).map { result ->
+            json.decodeFromJsonElement(AgentLoginPoll.serializer(), result)
+        }
+
+    override suspend fun authSubmitCode(loginId: String, code: String): Result<AgentLoginPoll> =
+        rpcCall(
+            "auth.submitCode",
+            buildJsonObject {
+                put("loginId", loginId)
+                put("code", code)
+            },
+        ).map { result ->
+            json.decodeFromJsonElement(AgentLoginPoll.serializer(), result)
+        }
+
+    override suspend fun authCancel(loginId: String): Result<Unit> =
+        rpcCall(
+            "auth.cancel",
+            buildJsonObject { put("loginId", loginId) },
+        ).map { }
 
     private suspend fun rpcCall(method: String, params: JsonElement): Result<JsonElement> {
         val ws = webSocket ?: return Result.failure(IllegalStateException("Not connected to bridge"))
@@ -292,14 +427,17 @@ internal class WebSocketAgentBridge(
 
             "session.input_requested" -> {
                 val requestId = params["requestId"]?.jsonPrimitive?.contentOrNull ?: return
-                val questions = params["questions"]?.toString() ?: "[]"
+                val questionsEl = params["questions"] ?: return
+                val questions = runCatching {
+                    json.decodeFromJsonElement(ListSerializer(UserInputQuestion.serializer()), questionsEl)
+                }.getOrDefault(emptyList())
                 _events.tryEmit(
                     BridgeEventEnvelope(
                         threadId = threadId,
                         event = AgentEvent.InputRequested(
                             seq = 0L,
                             requestId = RequestId(requestId),
-                            payloadJson = questions,
+                            questions = questions,
                         ),
                     ),
                 )

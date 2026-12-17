@@ -3,9 +3,16 @@ package com.ark.agentcore.mvi.session
 import com.ark.agentcore.domain.model.Account
 import com.ark.agentcore.domain.model.AccountId
 import com.ark.agentcore.domain.model.AgentEvent
+import com.ark.agentcore.domain.model.AgentLoginMode
+import com.ark.agentcore.domain.model.AgentLoginPoll
+import com.ark.agentcore.domain.model.AgentLoginStart
+import com.ark.agentcore.domain.model.AgentLoginStatus
 import com.ark.agentcore.domain.model.AuthKind
 import com.ark.agentcore.domain.model.BridgeEndpoint
 import com.ark.agentcore.domain.model.BridgeEventEnvelope
+import com.ark.agentcore.domain.model.GitHistoryPage
+import com.ark.agentcore.domain.model.GitStatusResult
+import com.ark.agentcore.domain.model.HarnessCommandsResult
 import com.ark.agentcore.domain.model.HarnessDescriptor
 import com.ark.agentcore.domain.model.HarnessId
 import com.ark.agentcore.domain.model.PendingInput
@@ -16,12 +23,15 @@ import com.ark.agentcore.domain.model.RuntimeState
 import com.ark.agentcore.domain.model.StartTurnRequest
 import com.ark.agentcore.domain.model.Thread
 import com.ark.agentcore.domain.model.ThreadId
+import com.ark.agentcore.domain.model.TranscriptContent
 import com.ark.agentcore.domain.model.TranscriptItem
-import com.ark.agentcore.domain.model.TranscriptKind
 import com.ark.agentcore.domain.model.TurnId
 import com.ark.agentcore.domain.model.TurnStatus
+import com.ark.agentcore.domain.model.UserInputAnswer
 import com.ark.agentcore.domain.model.Workspace
 import com.ark.agentcore.domain.model.WorkspaceId
+import com.ark.agentcore.domain.model.Worktree
+import com.ark.agentcore.domain.model.WorktreeSpec
 import com.ark.agentcore.domain.port.AgentBridgePort
 import com.ark.agentcore.domain.port.CredentialVaultPort
 import com.ark.agentcore.domain.port.GuestRuntimePort
@@ -92,12 +102,11 @@ class OrbitSessionStoreTest {
 
             assertEquals("", state.streamingText)
             assertEquals("", state.streamingReasoning)
-            assertEquals(TranscriptKind.USER, state.transcript[0].kind)
+            assertEquals(TranscriptContent.User("Hi"), state.transcript[0].content)
             assertEquals(1L, state.transcript[0].seq)
-            assertEquals(TranscriptKind.REASONING, state.transcript[1].kind)
+            assertEquals(TranscriptContent.Reasoning("Thinking... "), state.transcript[1].content)
             assertEquals(2L, state.transcript[1].seq)
-            assertTrue(state.transcript[1].contentJson.contains("Thinking..."))
-            assertEquals(TranscriptKind.ASSISTANT, state.transcript[2].kind)
+            assertEquals(TranscriptContent.Assistant("Hello world"), state.transcript[2].content)
             assertEquals(3L, state.transcript[2].seq)
             assertEquals("p-123", repo.getProviderSessionRef(threadId, harnessId)?.providerSessionId)
         } finally {
@@ -204,8 +213,7 @@ class OrbitSessionStoreTest {
             }
 
             assertEquals("", state.streamingText)
-            assertEquals(TranscriptKind.ASSISTANT, state.transcript[1].kind)
-            assertTrue(state.transcript[1].contentJson.contains("Partial answer"))
+            assertEquals(TranscriptContent.Assistant("Partial answer"), state.transcript[1].content)
         } finally {
             storeScope.cancel()
         }
@@ -271,6 +279,17 @@ private class FakeRuntimePort(
 
     override suspend fun prepareOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<String> =
         Result.success("/var/lib/agentcore/accounts/${harnessId.value}/${accountId.value}")
+
+    override suspend fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<Unit> =
+        Result.success(Unit)
+
+    override suspend fun stageAttachment(
+        threadId: ThreadId,
+        fileName: String,
+        openStream: () -> java.io.InputStream,
+    ): Result<String> = Result.success("/var/lib/agentcore/attachments/${threadId.value}/$fileName")
+
+    override suspend fun deleteThreadAttachments(threadId: ThreadId): Result<Unit> = Result.success(Unit)
 }
 
 private class FakeBridgePort : AgentBridgePort {
@@ -288,13 +307,36 @@ private class FakeBridgePort : AgentBridgePort {
     override suspend fun health(): Result<Boolean> = Result.success(true)
     override suspend fun listHarnesses(): Result<List<HarnessDescriptor>> = Result.success(emptyList())
     override suspend fun listModels(harnessId: HarnessId): Result<List<String>> = Result.success(emptyList())
+    override suspend fun listCommands(harnessId: HarnessId, workingDir: String): Result<HarnessCommandsResult> =
+        Result.success(HarnessCommandsResult())
+    override suspend fun installHarness(harnessId: HarnessId): Result<Unit> = Result.success(Unit)
     override suspend fun startTurn(request: StartTurnRequest): Result<TurnId> {
         lastStartRequest = request
         return Result.success(TurnId("t-1"))
     }
     override suspend fun steerTurn(threadId: ThreadId, message: String): Result<Unit> = Result.success(Unit)
     override suspend fun interruptTurn(threadId: ThreadId): Result<Unit> = Result.success(Unit)
-    override suspend fun respondInput(threadId: ThreadId, requestId: RequestId, responseJson: String): Result<Unit> = Result.success(Unit)
+    override suspend fun respondInput(
+        threadId: ThreadId,
+        requestId: RequestId,
+        answers: List<UserInputAnswer>,
+    ): Result<Unit> = Result.success(Unit)
+
+    override suspend fun gitStatus(repoPath: String): Result<GitStatusResult> = Result.success(GitStatusResult())
+    override suspend fun gitDiff(repoPath: String, path: String?): Result<String> = Result.success("")
+    override suspend fun gitHistory(repoPath: String, limit: Int, cursor: Int?): Result<GitHistoryPage> =
+        Result.success(GitHistoryPage())
+    override suspend fun worktreeCreate(spec: WorktreeSpec): Result<Worktree> =
+        Result.success(Worktree(spec.repoPath, "${spec.repoPath}/.wt", "agentcore/wt"))
+    override suspend fun worktreeDelete(repoPath: String, worktreePath: String): Result<Unit> = Result.success(Unit)
+    override suspend fun worktreeList(repoPath: String): Result<List<Worktree>> = Result.success(emptyList())
+    override suspend fun authStart(harnessId: HarnessId, accountId: AccountId, profileDir: String): Result<AgentLoginStart> =
+        Result.success(AgentLoginStart("l1", "https://example.com", AgentLoginMode.PASTE_CODE))
+    override suspend fun authPoll(loginId: String): Result<AgentLoginPoll> =
+        Result.success(AgentLoginPoll(AgentLoginStatus.DONE))
+    override suspend fun authSubmitCode(loginId: String, code: String): Result<AgentLoginPoll> =
+        Result.success(AgentLoginPoll(AgentLoginStatus.DONE))
+    override suspend fun authCancel(loginId: String): Result<Unit> = Result.success(Unit)
 }
 
 private class FakeVaultPort : CredentialVaultPort {
@@ -334,10 +376,12 @@ private class InMemorySessionRepository(
 
     override suspend fun getWorkspace(workspaceId: WorkspaceId): Workspace? = workspaces[workspaceId]
     override suspend fun saveWorkspace(workspace: Workspace) { workspaces[workspace.id] = workspace }
+    override suspend fun deleteWorkspace(workspaceId: WorkspaceId) { workspaces.remove(workspaceId) }
     override suspend fun getThread(threadId: ThreadId): Thread? = threads[threadId]?.value
     override suspend fun saveThread(thread: Thread) {
         threads.getOrPut(thread.id) { MutableStateFlow(thread) }.value = thread
     }
+    override suspend fun deleteThread(threadId: ThreadId) { threads.remove(threadId) }
     override suspend fun updateTurnStatus(threadId: ThreadId, status: TurnStatus, updatedAtEpochMs: Long) {
         threads[threadId]?.let { flow ->
             flow.value = flow.value?.copy(turnStatus = status, updatedAtEpochMs = updatedAtEpochMs)
@@ -353,10 +397,23 @@ private class InMemorySessionRepository(
         val nextSeq = (flow.value.maxOfOrNull { it.seq } ?: 0L) + 1L
         flow.value = flow.value + item.copy(seq = nextSeq)
     }
+    override suspend fun upsertTranscriptItem(item: TranscriptItem) {
+        val flow = transcripts.getOrPut(item.threadId) { MutableStateFlow(emptyList()) }
+        val existingIdx = flow.value.indexOfFirst { it.id == item.id }
+        if (existingIdx >= 0) {
+            val existingSeq = flow.value[existingIdx].seq
+            flow.value = flow.value.toMutableList().also { it[existingIdx] = item.copy(seq = existingSeq) }
+        } else {
+            val nextSeq = (flow.value.maxOfOrNull { it.seq } ?: 0L) + 1L
+            flow.value = flow.value + item.copy(seq = nextSeq)
+        }
+    }
     override suspend fun savePendingInput(input: PendingInput) {}
     override suspend fun updatePendingInputStatus(requestId: RequestId, status: PendingInputStatus) {}
     override suspend fun getDefaultAccount(harnessId: HarnessId): Account? =
         accounts.firstOrNull { it.harnessId == harnessId && it.isDefault }
     override suspend fun saveAccount(account: Account) { accounts.add(account) }
+    override suspend fun setDefaultAccount(harnessId: HarnessId, accountId: AccountId) {}
+    override suspend fun deleteAccount(accountId: AccountId) { accounts.removeAll { it.id == accountId } }
     override suspend fun reconcileInterruptedOnStartup(): Int = reconcileCount
 }

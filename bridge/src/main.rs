@@ -1,3 +1,5 @@
+mod auth;
+mod git;
 mod protocol;
 mod server;
 

@@ -1,15 +1,20 @@
 package com.ark.agentcore.mvi.session
 
 import com.ark.agentcore.domain.model.AgentEvent
+import com.ark.agentcore.domain.model.ExecutionConfig
 import com.ark.agentcore.domain.model.PendingInput
 import com.ark.agentcore.domain.model.PendingInputStatus
 import com.ark.agentcore.domain.model.ProviderSessionRef
 import com.ark.agentcore.domain.model.RequestId
 import com.ark.agentcore.domain.model.StartTurnRequest
 import com.ark.agentcore.domain.model.ThreadId
+import com.ark.agentcore.domain.model.ToolCallStatus
+import com.ark.agentcore.domain.model.TranscriptContent
 import com.ark.agentcore.domain.model.TranscriptItem
-import com.ark.agentcore.domain.model.TranscriptKind
+import com.ark.agentcore.domain.model.TurnOverrides
 import com.ark.agentcore.domain.model.TurnStatus
+import com.ark.agentcore.domain.model.UsageWindow
+import com.ark.agentcore.domain.model.UserInputAnswer
 import com.ark.agentcore.domain.port.AgentBridgePort
 import com.ark.agentcore.domain.port.CredentialVaultPort
 import com.ark.agentcore.domain.port.GuestRuntimePort
@@ -29,6 +34,9 @@ data class SessionMviState(
     val turnStatus: TurnStatus = TurnStatus.IDLE,
     val streamingText: String = "",
     val streamingReasoning: String = "",
+    val contextTokens: Long? = null,
+    val contextWindow: Long? = null,
+    val planUsage: List<UsageWindow> = emptyList(),
     val transcript: List<TranscriptItem> = emptyList(),
     val pendingInputs: List<PendingInput> = emptyList(),
 )
@@ -38,10 +46,15 @@ sealed interface SessionSideEffect {
 }
 
 interface SessionStore : ContainerHost<SessionMviState, SessionSideEffect> {
-    fun sendMessage(prompt: String): Job
+    fun sendMessage(
+        prompt: String,
+        attachments: List<String> = emptyList(),
+        overrides: TurnOverrides? = null,
+    ): Job
+
     fun steer(message: String): Job
     fun interrupt(): Job
-    fun respondInput(requestId: RequestId, responseJson: String): Job
+    fun respondInput(requestId: RequestId, answers: List<UserInputAnswer>): Job
 }
 
 internal class OrbitSessionStore(
@@ -84,7 +97,11 @@ internal class OrbitSessionStore(
         }
     }
 
-    override fun sendMessage(prompt: String) = intent {
+    override fun sendMessage(
+        prompt: String,
+        attachments: List<String>,
+        overrides: TurnOverrides?,
+    ) = intent {
         awaitStartup()
         val thread = sessionRepository.getThread(threadId)
         if (thread == null) {
@@ -97,14 +114,14 @@ internal class OrbitSessionStore(
             return@intent
         }
 
+        val effectiveConfig = mergeExecutionConfig(thread.executionConfig, overrides)
         val now = clockMs()
         sessionRepository.appendTranscriptItem(
             TranscriptItem(
                 id = UUID.randomUUID().toString(),
                 threadId = threadId,
                 seq = 0L,
-                kind = TranscriptKind.USER,
-                contentJson = """{"text":${escapeJsonString(prompt)}}""",
+                content = TranscriptContent.User(prompt),
                 createdAtEpochMs = now,
             ),
         )
@@ -127,8 +144,12 @@ internal class OrbitSessionStore(
                     harnessId = thread.activeHarnessId,
                     model = thread.activeModel,
                     prompt = prompt,
-                    workingDir = workspace.guestPath,
+                    workingDir = thread.worktree?.path ?: workspace.guestPath,
                     providerSessionId = sessionRef?.providerSessionId,
+                    executionConfig = effectiveConfig,
+                    attachments = attachments,
+                    systemInstructions = thread.systemInstructions ?: workspace.systemInstructions,
+                    mcpServers = thread.mcpServers ?: workspace.mcpServers,
                     env = env,
                 ),
             ).getOrThrow()
@@ -153,8 +174,8 @@ internal class OrbitSessionStore(
         }
     }
 
-    override fun respondInput(requestId: RequestId, responseJson: String) = intent {
-        bridgePort.respondInput(threadId, requestId, responseJson)
+    override fun respondInput(requestId: RequestId, answers: List<UserInputAnswer>) = intent {
+        bridgePort.respondInput(threadId, requestId, answers)
             .onSuccess {
                 sessionRepository.updatePendingInputStatus(requestId, PendingInputStatus.ANSWERED)
             }
@@ -186,13 +207,18 @@ internal class OrbitSessionStore(
             }
 
             is AgentEvent.ToolCallStarted -> {
-                sessionRepository.appendTranscriptItem(
+                sessionRepository.upsertTranscriptItem(
                     TranscriptItem(
                         id = event.callId,
                         threadId = threadId,
                         seq = event.seq,
-                        kind = TranscriptKind.TOOL_CALL,
-                        contentJson = """{"callId":${escapeJsonString(event.callId)},"tool":${escapeJsonString(event.toolName)},"input":${event.inputJson}}""",
+                        content = TranscriptContent.ToolCall(
+                            callId = event.callId,
+                            toolKind = event.toolKind,
+                            title = event.title,
+                            inputJson = event.inputJson,
+                            status = ToolCallStatus.RUNNING,
+                        ),
                         providerMetaJson = event.providerMetaJson,
                         createdAtEpochMs = clockMs(),
                     ),
@@ -200,27 +226,100 @@ internal class OrbitSessionStore(
             }
 
             is AgentEvent.ToolCallFinished -> {
-                sessionRepository.appendTranscriptItem(
+                val existing = state.transcript
+                    .firstOrNull { it.id == event.callId }
+                    ?.content as? TranscriptContent.ToolCall
+                val merged = (existing ?: TranscriptContent.ToolCall(callId = event.callId, toolKind = "tool")).copy(
+                    status = if (event.isError) ToolCallStatus.FAILED else ToolCallStatus.COMPLETED,
+                    output = event.output,
+                    diff = event.diff,
+                    previewPaths = event.previewPaths,
+                    exitCode = event.exitCode,
+                )
+                sessionRepository.upsertTranscriptItem(
                     TranscriptItem(
-                        id = "${event.callId}:result",
+                        id = event.callId,
                         threadId = threadId,
                         seq = event.seq,
-                        kind = TranscriptKind.TOOL_CALL,
-                        contentJson = """{"callId":${escapeJsonString(event.callId)},"output":${event.outputJson},"isError":${event.isError}}""",
+                        content = merged,
                         providerMetaJson = event.providerMetaJson,
                         createdAtEpochMs = clockMs(),
                     ),
                 )
             }
 
-            is AgentEvent.PlanUpdated -> {
+            is AgentEvent.ToolReviewed -> {
+                val existing = state.transcript
+                    .firstOrNull { it.id == event.callId }
+                    ?.content as? TranscriptContent.ToolCall
+                if (existing != null) {
+                    sessionRepository.upsertTranscriptItem(
+                        TranscriptItem(
+                            id = event.callId,
+                            threadId = threadId,
+                            seq = event.seq,
+                            content = existing.copy(review = event.review),
+                            providerMetaJson = event.providerMetaJson,
+                            createdAtEpochMs = clockMs(),
+                        ),
+                    )
+                }
+            }
+
+            is AgentEvent.PlanUsage -> {
+                reduce { state.copy(planUsage = event.windows) }
                 sessionRepository.appendTranscriptItem(
                     TranscriptItem(
                         id = UUID.randomUUID().toString(),
                         threadId = threadId,
                         seq = event.seq,
-                        kind = TranscriptKind.PLAN,
-                        contentJson = event.planJson,
+                        content = TranscriptContent.PlanUsage(
+                            windows = event.windows,
+                            planLabel = event.planLabel,
+                        ),
+                        providerMetaJson = event.providerMetaJson,
+                        createdAtEpochMs = clockMs(),
+                    ),
+                )
+            }
+
+            is AgentEvent.ContextUsage -> {
+                reduce { state.copy(contextTokens = event.tokens, contextWindow = event.window) }
+            }
+
+            is AgentEvent.TokenUsage,
+            is AgentEvent.AvailableCommands,
+            is AgentEvent.SubagentEvent -> Unit
+
+            is AgentEvent.GeneratedImage -> {
+                sessionRepository.appendTranscriptItem(
+                    TranscriptItem(
+                        id = event.imageId,
+                        threadId = threadId,
+                        seq = event.seq,
+                        content = TranscriptContent.GeneratedImage(
+                            imageId = event.imageId,
+                            path = event.path,
+                            name = event.name,
+                            mimeType = event.mimeType,
+                        ),
+                        providerMetaJson = event.providerMetaJson,
+                        createdAtEpochMs = clockMs(),
+                    ),
+                )
+            }
+
+            is AgentEvent.VisualArtifact -> {
+                sessionRepository.appendTranscriptItem(
+                    TranscriptItem(
+                        id = event.artifactId,
+                        threadId = threadId,
+                        seq = event.seq,
+                        content = TranscriptContent.VisualArtifact(
+                            artifactId = event.artifactId,
+                            path = event.path,
+                            title = event.title,
+                        ),
                         providerMetaJson = event.providerMetaJson,
                         createdAtEpochMs = clockMs(),
                     ),
@@ -233,7 +332,7 @@ internal class OrbitSessionStore(
                         id = UUID.randomUUID().toString(),
                         threadId = threadId,
                         requestId = event.requestId,
-                        payloadJson = event.payloadJson,
+                        questions = event.questions,
                         status = PendingInputStatus.PENDING,
                     ),
                 )
@@ -277,8 +376,7 @@ internal class OrbitSessionStore(
                     id = UUID.randomUUID().toString(),
                     threadId = threadId,
                     seq = seq,
-                    kind = TranscriptKind.REASONING,
-                    contentJson = """{"text":${escapeJsonString(reasoning)}}""",
+                    content = TranscriptContent.Reasoning(reasoning),
                     providerMetaJson = providerMetaJson,
                     createdAtEpochMs = clockMs(),
                 ),
@@ -291,8 +389,7 @@ internal class OrbitSessionStore(
                     id = UUID.randomUUID().toString(),
                     threadId = threadId,
                     seq = seq,
-                    kind = TranscriptKind.ASSISTANT,
-                    contentJson = """{"text":${escapeJsonString(finalText)}}""",
+                    content = TranscriptContent.Assistant(finalText),
                     providerMetaJson = providerMetaJson,
                     createdAtEpochMs = clockMs(),
                 ),
@@ -300,24 +397,20 @@ internal class OrbitSessionStore(
         }
     }
 
-    private fun escapeJsonString(value: String): String = buildString(value.length + 2) {
-        append('"')
-        for (ch in value) {
-            when (ch) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                '\b' -> append("\\b")
-                '\u000c' -> append("\\f")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> if (ch < ' ') {
-                    append("\\u%04x".format(ch.code))
-                } else {
-                    append(ch)
-                }
-            }
-        }
-        append('"')
+    private fun mergeExecutionConfig(
+        base: ExecutionConfig,
+        overrides: TurnOverrides?,
+    ): ExecutionConfig = if (overrides == null) {
+        base
+    } else {
+        base.copy(
+            planMode = overrides.planMode ?: base.planMode,
+            reasoningLevel = overrides.reasoningLevel ?: base.reasoningLevel,
+            approvalMode = overrides.approvalMode ?: base.approvalMode,
+            modelOptionsJson = overrides.modelOptionsJson ?: base.modelOptionsJson,
+            codeMode = overrides.codeMode ?: base.codeMode,
+            zeronMcpOnly = overrides.zeronMcpOnly ?: base.zeronMcpOnly,
+            disableNativeSubagents = overrides.disableNativeSubagents ?: base.disableNativeSubagents,
+        )
     }
 }

@@ -16,6 +16,9 @@ internal interface WorkspaceDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: WorkspaceEntity)
+
+    @Query("DELETE FROM workspaces WHERE id = :id")
+    suspend fun deleteById(id: String)
 }
 
 @Dao
@@ -37,6 +40,9 @@ internal interface ThreadDao {
 
     @Query("UPDATE threads SET turnStatus = 'INTERRUPTED' WHERE turnStatus = 'RUNNING'")
     suspend fun markRunningAsInterrupted(): Int
+
+    @Query("DELETE FROM threads WHERE id = :id")
+    suspend fun deleteById(id: String)
 }
 
 @Dao
@@ -55,6 +61,9 @@ internal interface TranscriptDao {
 
     @Query("SELECT MAX(seq) FROM transcript_items WHERE threadId = :threadId")
     suspend fun maxSeq(threadId: String): Long?
+
+    @Query("SELECT * FROM transcript_items WHERE id = :id")
+    suspend fun getById(id: String): TranscriptItemEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: TranscriptItemEntity)
@@ -85,6 +94,12 @@ internal interface AccountDao {
 
     @Query("UPDATE accounts SET isDefault = 0 WHERE harnessId = :harnessId")
     suspend fun clearDefault(harnessId: String)
+
+    @Query("UPDATE accounts SET isDefault = 1 WHERE id = :id AND harnessId = :harnessId")
+    suspend fun setDefault(harnessId: String, id: String)
+
+    @Query("DELETE FROM accounts WHERE id = :id")
+    suspend fun deleteById(id: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: AccountEntity)

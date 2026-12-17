@@ -12,7 +12,7 @@ import androidx.room.RoomDatabase
         PendingInputEntity::class,
         AccountEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 internal abstract class AgentCoreDatabase : RoomDatabase() {

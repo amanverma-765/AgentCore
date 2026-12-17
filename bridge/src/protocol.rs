@@ -75,15 +75,87 @@ pub struct HarnessModelsParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HarnessCommandsParams {
+    pub harness_id: String,
+    pub cwd: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessInstallParams {
+    pub harness_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRepoParams {
+    pub repo_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffParams {
+    pub repo_path: String,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHistoryParams {
+    pub repo_path: String,
+    #[serde(default = "default_history_limit")]
+    pub limit: usize,
+    pub cursor: Option<usize>,
+}
+
+fn default_history_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktreeDeleteParams {
+    pub repo_path: String,
+    pub worktree_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStartParams {
+    pub harness_id: String,
+    pub account_id: String,
+    pub profile_dir: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthLoginIdParams {
+    pub login_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthSubmitCodeParams {
+    pub login_id: String,
+    pub code: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionRunParams {
     pub thread_id: String,
-    pub harness_id: String,
-    pub model: Option<String>,
-    pub prompt: String,
-    pub working_dir: String,
-    pub provider_session_id: Option<String>,
+    #[serde(flatten)]
+    pub run_request: zeron_proto::RunRequest,
+    #[serde(default)]
+    pub mcp: Option<zeron_proto::McpServer>,
+    #[serde(default)]
+    pub extra_mcp: Vec<zeron_proto::McpServer>,
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub system_instructions: Option<String>,
+    #[serde(default)]
+    pub disable_native_subagents: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,10 +209,16 @@ mod tests {
             "method": "session.run",
             "params": {
                 "threadId": "th-1",
-                "harnessId": "claude-code",
+                "harness": "claude-code",
                 "model": "claude-sonnet-4-5",
                 "prompt": "Hello",
-                "workingDir": "/root/ws",
+                "cwd": "/root/ws",
+                "sandbox": "danger-full-access",
+                "plan": true,
+                "reasoning": "high",
+                "access": "auto-accept-edits",
+                "autoApprove": true,
+                "attachments": ["/var/lib/a.png"],
                 "env": {"ANTHROPIC_API_KEY": "sk-test"}
             }
         }"#;
@@ -148,6 +226,10 @@ mod tests {
         assert_eq!(req.method, "session.run");
         let params: SessionRunParams = serde_json::from_value(req.params).unwrap();
         assert_eq!(params.thread_id, "th-1");
+        assert_eq!(params.run_request.harness, Some(zeron_proto::HarnessId::ClaudeCode));
+        assert_eq!(params.run_request.cwd, "/root/ws");
+        assert!(params.run_request.plan);
+        assert_eq!(params.run_request.attachments, vec!["/var/lib/a.png"]);
         assert_eq!(params.env.get("ANTHROPIC_API_KEY").unwrap(), "sk-test");
     }
 

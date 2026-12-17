@@ -7,6 +7,7 @@ import com.ark.agentcore.domain.model.AccountId
 import com.ark.agentcore.domain.model.BridgeEndpoint
 import com.ark.agentcore.domain.model.HarnessId
 import com.ark.agentcore.domain.model.RuntimeState
+import com.ark.agentcore.domain.model.ThreadId
 import com.ark.agentcore.domain.port.GuestRuntimePort
 import com.ark.proot.BindMount
 import com.ark.proot.ProotConfig
@@ -27,6 +28,7 @@ import org.koin.android.ext.koin.androidContext
 import org.koin.dsl.module
 import java.io.Closeable
 import java.io.File
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.UUID
@@ -38,6 +40,10 @@ internal interface GuestRuntimeAdapter {
     fun isPortOpen(host: String, port: Int): Boolean
     fun isIgnoringBatteryOptimizations(): Boolean
     fun ensureOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): String
+    fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId)
+    fun stageAttachment(threadId: ThreadId, fileName: String, openStream: () -> InputStream): String
+    fun deleteThreadAttachments(threadId: ThreadId)
+    fun syncForegroundService(active: Boolean)
     fun acquireWakeLock()
     fun releaseWakeLock()
     fun shutdownAll()
@@ -82,12 +88,14 @@ internal class ProotGuestRuntime(
                 _runtimeState.value = RuntimeState.StartingBridge
                 val token = UUID.randomUUID().toString()
                 val endpoint = startBridgeWithBackoff(runtimeConfig.bridgePort, token)
+                adapter.syncForegroundService(true)
                 adapter.acquireWakeLock()
                 activeEndpoint = endpoint
                 _runtimeState.value = RuntimeState.Ready(endpoint)
                 endpoint
             }.onFailure { err ->
                 activeEndpoint = null
+                adapter.syncForegroundService(false)
                 _runtimeState.value = RuntimeState.Degraded(err.message ?: "PRoot startup failed")
             }
         }
@@ -99,6 +107,7 @@ internal class ProotGuestRuntime(
             bridgeSession = null
             activeEndpoint = null
             runCatching { adapter.shutdownAll() }
+            adapter.syncForegroundService(false)
             adapter.releaseWakeLock()
             _runtimeState.value = RuntimeState.Stopped
         }
@@ -118,6 +127,32 @@ internal class ProotGuestRuntime(
             adapter.ensureOAuthProfileDir(harnessId, accountId)
         }
     }
+
+    override suspend fun deleteOAuthProfileDir(
+        harnessId: HarnessId,
+        accountId: AccountId,
+    ): Result<Unit> = withContext(dispatchers.io) {
+        runCatching {
+            adapter.deleteOAuthProfileDir(harnessId, accountId)
+        }
+    }
+
+    override suspend fun stageAttachment(
+        threadId: ThreadId,
+        fileName: String,
+        openStream: () -> InputStream,
+    ): Result<String> = withContext(dispatchers.io) {
+        runCatching {
+            adapter.stageAttachment(threadId, fileName, openStream)
+        }
+    }
+
+    override suspend fun deleteThreadAttachments(threadId: ThreadId): Result<Unit> =
+        withContext(dispatchers.io) {
+            runCatching {
+                adapter.deleteThreadAttachments(threadId)
+            }
+        }
 
     private suspend fun startBridgeWithBackoff(
         port: Int,
@@ -167,7 +202,8 @@ private class AndroidProotAdapter(
 
     override suspend fun ensureProvisioned(onProgress: (RuntimeState) -> Unit) {
         val prootEngine = getOrCreateEngine()
-        prootEngine.sessions.autoManageForegroundService = true
+        // ProotGuestRuntime owns foreground service lifetime across both the bridge and UI terminals.
+        prootEngine.sessions.autoManageForegroundService = false
         prootEngine.ensureReady { prov ->
             onProgress(prov.toRuntimeState())
         }
@@ -208,6 +244,55 @@ private class AndroidProotAdapter(
             throw IllegalStateException("Failed to create OAuth profile dir: ${hostDir.absolutePath}")
         }
         return "/$guestRelative"
+    }
+
+    override fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId) {
+        val harnessSeg = requireSafePathSegment("harnessId", harnessId.value)
+        val accountSeg = requireSafePathSegment("accountId", accountId.value)
+        val prootEngine = getOrCreateEngine()
+        File(prootEngine.rootfsDir, "var/lib/agentcore/accounts/$harnessSeg/$accountSeg").deleteRecursively()
+    }
+
+    override fun stageAttachment(
+        threadId: ThreadId,
+        fileName: String,
+        openStream: () -> InputStream,
+    ): String {
+        val threadSeg = requireSafePathSegment("threadId", threadId.value)
+        val safeName = requireSafePathSegment("fileName", fileName)
+        val prootEngine = getOrCreateEngine()
+        val guestRelativeDir = "var/lib/agentcore/attachments/$threadSeg"
+        val hostDir = File(prootEngine.rootfsDir, guestRelativeDir)
+        if (!hostDir.exists() && !hostDir.mkdirs()) {
+            throw IllegalStateException("Failed to create attachments dir: ${hostDir.absolutePath}")
+        }
+        val stagedName = "${UUID.randomUUID()}-$safeName"
+        val hostFile = File(hostDir, stagedName)
+        openStream().use { input ->
+            hostFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
+        return "/$guestRelativeDir/$stagedName"
+    }
+
+    override fun deleteThreadAttachments(threadId: ThreadId) {
+        val threadSeg = requireSafePathSegment("threadId", threadId.value)
+        val prootEngine = getOrCreateEngine()
+        File(prootEngine.rootfsDir, "var/lib/agentcore/attachments/$threadSeg").deleteRecursively()
+    }
+
+    override fun syncForegroundService(active: Boolean) {
+        val prootEngine = engine ?: return
+        if (active) {
+            prootEngine.sessions.syncForegroundService(
+                enable = true,
+                title = "AgentCore Runtime",
+                text = "Agent bridge active",
+            )
+        } else {
+            prootEngine.sessions.syncForegroundService(enable = false)
+        }
     }
 
     override fun acquireWakeLock() {

@@ -12,7 +12,11 @@ import com.ark.agentcore.domain.port.AgentBridgePort
 import com.ark.agentcore.domain.port.CredentialVaultPort
 import com.ark.agentcore.domain.port.GuestRuntimePort
 import com.ark.agentcore.domain.port.SessionRepository
+import com.ark.agentcore.mvi.account.AccountStore
+import com.ark.agentcore.mvi.git.WorkspaceGitStore
+import com.ark.agentcore.mvi.harness.HarnessCatalogStore
 import com.ark.agentcore.mvi.session.SessionCoordinator
+import com.ark.agentcore.mvi.workspace.WorkspaceStore
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -31,6 +35,10 @@ class BackendSmokeTest {
         assertNotNull(koin.get<SessionRepository>())
         assertNotNull(koin.get<CredentialVaultPort>())
         assertNotNull(koin.get<SessionCoordinator>())
+        assertNotNull(koin.get<WorkspaceStore>())
+        assertNotNull(koin.get<AccountStore>())
+        assertNotNull(koin.get<HarnessCatalogStore>())
+        assertNotNull(koin.get<WorkspaceGitStore>())
     }
 
     @Test

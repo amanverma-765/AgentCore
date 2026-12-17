@@ -7,10 +7,9 @@ import com.ark.agentcore.domain.model.RequestId
 import com.ark.agentcore.domain.model.StartTurnRequest
 import com.ark.agentcore.domain.model.ThreadId
 import com.ark.agentcore.domain.model.TurnId
+import com.ark.agentcore.domain.model.UserInputAnswer
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
@@ -130,23 +129,36 @@ class WebSocketAgentBridgeTest {
     }
 
     @Test
-    fun `maps plain text toolResult output as valid JSON, maps planUsage, and rejects invalid respondInput JSON`() = runBlocking {
+    fun `maps typed toolCall kind, toolResult diff, planUsage, contextUsage, and typed UserInputQuestion`() = runBlocking {
         val server = MockWebServer()
+        var capturedRespondInput: String? = null
         server.enqueue(
             MockResponse().withWebSocketUpgrade(
                 object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
-                        if (text.contains("\"session.run\"")) {
-                            webSocket.send("""{"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-55"}}""")
-                            webSocket.send(
-                                """{"jsonrpc":"2.0","method":"session.event","params":{"threadId":"th-2","seq":1,"event":{"type":"toolResult","id":"c1","isError":false,"output":"line1\n\"quoted\""}}}""",
-                            )
-                            webSocket.send(
-                                """{"jsonrpc":"2.0","method":"session.event","params":{"threadId":"th-2","seq":2,"event":{"type":"planUsage","windows":[],"planLabel":"pro"}}}""",
-                            )
-                            webSocket.send(
-                                """{"jsonrpc":"2.0","method":"session.input_requested","params":{"threadId":"th-2","requestId":"req-9","questions":[]}}""",
-                            )
+                        when {
+                            text.contains("\"session.run\"") -> {
+                                webSocket.send("""{"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-55"}}""")
+                                webSocket.send(
+                                    """{"jsonrpc":"2.0","method":"session.event","params":{"threadId":"th-2","seq":1,"event":{"type":"toolCall","id":"c1","call":{"kind":"bash","command":"ls -la"}}}}""",
+                                )
+                                webSocket.send(
+                                    """{"jsonrpc":"2.0","method":"session.event","params":{"threadId":"th-2","seq":2,"event":{"type":"toolResult","id":"c1","isError":false,"output":"line1\n\"quoted\"","diff":{"path":"a.kt","oldText":"old","newText":"new"},"previewPaths":["a.kt"],"exitCode":0}}}""",
+                                )
+                                webSocket.send(
+                                    """{"jsonrpc":"2.0","method":"session.event","params":{"threadId":"th-2","seq":3,"event":{"type":"planUsage","windows":[{"label":"5h","usedFraction":0.25}],"planLabel":"pro"}}}""",
+                                )
+                                webSocket.send(
+                                    """{"jsonrpc":"2.0","method":"session.event","params":{"threadId":"th-2","seq":4,"event":{"type":"contextUsage","tokens":1200,"window":200000}}}""",
+                                )
+                                webSocket.send(
+                                    """{"jsonrpc":"2.0","method":"session.input_requested","params":{"threadId":"th-2","requestId":"req-9","questions":[{"id":"q1","header":"Approve edit","question":"Allow?","options":["Yes","No"]}]}}""",
+                                )
+                            }
+                            text.contains("\"session.respondInput\"") -> {
+                                capturedRespondInput = text
+                                webSocket.send("""{"jsonrpc":"2.0","id":2,"result":{"ok":true}}""")
+                            }
                         }
                     }
                 },
@@ -159,12 +171,12 @@ class WebSocketAgentBridgeTest {
             bridge.connect(BridgeEndpoint(server.hostName, server.port, "tok")).getOrThrow()
 
             val eventsDeferred = async(start = CoroutineStart.UNDISPATCHED) {
-                bridge.events.take(3).toList()
+                bridge.events.take(5).toList()
             }
             bridge.startTurn(
                 StartTurnRequest(
                     threadId = ThreadId("th-2"),
-                    harnessId = HarnessId("claude-code"),
+                    harnessId = HarnessId.CLAUDE_CODE,
                     model = "claude-sonnet-4-5",
                     prompt = "Hi",
                     workingDir = "/root/ws",
@@ -172,16 +184,35 @@ class WebSocketAgentBridgeTest {
             ).getOrThrow()
 
             val events = withTimeout(2_000) { eventsDeferred.await() }.map { it.event }
-            val toolResult = events[0] as AgentEvent.ToolCallFinished
-            val parsed = Json.parseToJsonElement(toolResult.outputJson) as JsonPrimitive
-            assertEquals("line1\n\"quoted\"", parsed.content)
+            val started = events[0] as AgentEvent.ToolCallStarted
+            assertEquals("bash", started.toolKind)
+            assertEquals("ls -la", started.title)
 
-            assertTrue(events[1] is AgentEvent.PlanUpdated)
-            val inputReq = events[2] as AgentEvent.InputRequested
+            val toolResult = events[1] as AgentEvent.ToolCallFinished
+            assertEquals("line1\n\"quoted\"", toolResult.output)
+            assertEquals("a.kt", toolResult.diff?.path)
+            assertEquals(listOf("a.kt"), toolResult.previewPaths)
+            assertEquals(0, toolResult.exitCode)
+
+            val planUsage = events[2] as AgentEvent.PlanUsage
+            assertEquals("pro", planUsage.planLabel)
+            assertEquals(1, planUsage.windows.size)
+
+            val ctxUsage = events[3] as AgentEvent.ContextUsage
+            assertEquals(1200L, ctxUsage.tokens)
+
+            val inputReq = events[4] as AgentEvent.InputRequested
             assertEquals(RequestId("req-9"), inputReq.requestId)
+            assertEquals(1, inputReq.questions.size)
+            assertTrue(inputReq.questions[0].isApproval)
 
-            val badRespond = bridge.respondInput(ThreadId("th-2"), RequestId("req-9"), "{not-json")
-            assertTrue(badRespond.isFailure)
+            val respond = bridge.respondInput(
+                ThreadId("th-2"),
+                RequestId("req-9"),
+                listOf(UserInputAnswer(questionId = "q1", labels = listOf("Yes"))),
+            )
+            assertTrue(respond.isSuccess)
+            assertTrue(capturedRespondInput!!.contains("\"questionId\":\"q1\""))
         } finally {
             server.shutdown()
         }
