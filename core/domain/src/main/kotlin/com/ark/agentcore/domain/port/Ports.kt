@@ -39,6 +39,7 @@ interface AgentBridgePort {
     suspend fun disconnect()
     suspend fun health(): Result<Boolean>
     suspend fun listHarnesses(): Result<List<HarnessDescriptor>>
+    suspend fun listModels(harnessId: HarnessId): Result<List<String>>
     suspend fun startTurn(request: StartTurnRequest): Result<TurnId>
     suspend fun steerTurn(threadId: ThreadId, message: String): Result<Unit>
     suspend fun interruptTurn(threadId: ThreadId): Result<Unit>

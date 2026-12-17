@@ -86,7 +86,7 @@ internal class OrbitSessionStore(
             TranscriptItem(
                 id = UUID.randomUUID().toString(),
                 threadId = threadId,
-                seq = now,
+                seq = 0L,
                 kind = TranscriptKind.USER,
                 contentJson = """{"text":${orgJsonString(prompt)}}""",
                 createdAtEpochMs = now,

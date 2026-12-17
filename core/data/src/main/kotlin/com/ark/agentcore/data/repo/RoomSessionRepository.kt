@@ -75,7 +75,10 @@ internal class RoomSessionRepository(
     }
 
     override suspend fun appendTranscriptItem(item: TranscriptItem) {
-        db.transcriptDao().upsert(item.toEntity())
+        db.withTransaction {
+            val nextSeq = (db.transcriptDao().maxSeq(item.threadId.value) ?: 0L) + 1L
+            db.transcriptDao().upsert(item.copy(seq = nextSeq).toEntity())
+        }
     }
 
     override suspend fun savePendingInput(input: PendingInput) {
@@ -90,7 +93,12 @@ internal class RoomSessionRepository(
         db.accountDao().getDefault(harnessId.value)?.toDomain()
 
     override suspend fun saveAccount(account: Account) {
-        db.accountDao().upsert(account.toEntity())
+        db.withTransaction {
+            if (account.isDefault) {
+                db.accountDao().clearDefault(account.harnessId.value)
+            }
+            db.accountDao().upsert(account.toEntity())
+        }
     }
 
     override suspend fun reconcileInterruptedOnStartup(): Int =

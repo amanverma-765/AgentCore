@@ -23,6 +23,8 @@ class StartTurnUseCase(
         val workspace = sessionRepository.getWorkspace(thread.workspaceId)
             ?: return Result.failure(IllegalArgumentException("Unknown workspace: ${thread.workspaceId.value}"))
 
+        val endpoint = runtimePort.ensureReady().getOrElse { return Result.failure(it) }
+
         val account = sessionRepository.getDefaultAccount(thread.activeHarnessId)
         val env = buildMap {
             if (account != null) {
@@ -35,7 +37,6 @@ class StartTurnUseCase(
             }
         }
 
-        val endpoint = runtimePort.ensureReady().getOrElse { return Result.failure(it) }
         bridgePort.connect(endpoint).getOrElse { return Result.failure(it) }
 
         val sessionRef = sessionRepository.getProviderSessionRef(threadId, thread.activeHarnessId)

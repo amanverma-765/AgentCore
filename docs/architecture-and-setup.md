@@ -85,7 +85,7 @@ All implementation classes inside `:core:*` are `internal`. Each module exposes 
 - `workspaces` (`WorkspaceEntity`): `id`, `name`, `guestPath`, `gitRemote?`, `createdAtEpochMs`
 - `threads` (`ThreadEntity`): `id`, `workspaceId`, `title`, `activeHarnessId`, `activeModel`, `turnStatus` (`IDLE` | `RUNNING` | `INTERRUPTED` | `FAILED`), `updatedAtEpochMs`
 - `provider_session_refs` (`ProviderSessionRefEntity`): composite PK `(threadId, harnessId)` → `providerSessionId` for resuming provider sessions or switching harnesses mid-thread
-- `transcript_items` (`TranscriptItemEntity`): `id`, `threadId`, `seq`, `kind` (`USER` | `ASSISTANT` | `TOOL_CALL` | `PLAN` | `REASONING`), `contentJson`, `providerMetaJson?`, `createdAtEpochMs`
+- `transcript_items` (`TranscriptItemEntity`): `id`, `threadId`, `seq` (monotonic per-thread sequence assigned transactionally by `RoomSessionRepository.appendTranscriptItem`), `kind` (`USER` | `ASSISTANT` | `TOOL_CALL` | `PLAN` | `REASONING`), `contentJson`, `providerMetaJson?`, `createdAtEpochMs`
 - `pending_inputs` (`PendingInputEntity`): `id`, `threadId`, `requestId`, `payloadJson`, `status` (`PENDING` | `ANSWERED` | `EXPIRED`)
 - `accounts` (`AccountEntity`): `id`, `harnessId`, `authKind` (`OAUTH` | `API_KEY`), `label`, `guestProfilePath?`, `isDefault`
 
@@ -98,7 +98,7 @@ All implementation classes inside `:core:*` are `internal`. Each module exposes 
 
 ## 5. Crash, OOM, and Doze Recovery
 
-- **Bridge Restart Backoff**: `ProotGuestRuntime.startBridgeWithBackoff` retries bridge startup up to `maxBridgeRestarts` (default `3`) with exponential backoff (`500ms`, `1000ms`, ...).
+- **Bridge Restart Backoff & Mid-Session Disconnect**: `ProotGuestRuntime.startBridgeWithBackoff` retries bridge startup up to `maxBridgeRestarts` (default `3`) with exponential backoff (`500ms`, `1000ms`, ...). If the WebSocket drops unexpectedly mid-turn, `WebSocketAgentBridge` emits `AgentEvent.TurnInterrupted` for active threads so `SessionStore` reconciles `RUNNING → INTERRUPTED` in Room immediately.
 - **Foreground Service & WakeLock**: `ProotEngine.sessions.autoManageForegroundService = true` reuses `:prootkit`'s `ProotForegroundService`, paired with `ProotWakeGuard` (`PARTIAL_WAKE_LOCK` + `WifiLock`). If battery-optimization exemption is missing, `ProotGuestRuntime` emits `RuntimeSideEffect.BatteryOptimizationRecommended`.
 - **Startup Reconciliation**: `AgentCoreApp.onCreate` invokes `ReconcileStartupUseCase` on `ApplicationScope`, which:
   1. Calls `ProotOrphanSweeper.sweep()` to clean up orphaned PRoot/bridge processes from a previous crash/OOM.

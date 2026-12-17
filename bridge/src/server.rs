@@ -20,7 +20,7 @@ use zeron_proto::{AccessMode, RunRequest, SandboxLevel, UserInputAnswer, UserInp
 struct ActiveSession {
     steering: mpsc::Sender<SteerMessage>,
     interrupt: CancellationToken,
-    pending_inputs: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>>,
+    pending_inputs: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>>,
 }
 
 #[derive(Clone)]
@@ -200,7 +200,10 @@ async fn dispatch_text(
                             .map(|s| s.pending_inputs.clone())
                     };
                     if let Some(pending) = pending {
-                        let tx = pending.lock().await.remove(&p.request_id);
+                        let tx = pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&p.request_id);
                         if let Some(tx) = tx {
                             let _ = tx.send(p.answers);
                             JsonRpcResponse::ok(id, json!({ "ok": true }))
@@ -240,8 +243,8 @@ async fn start_session_run(
     let turn_id = uuid::Uuid::new_v4().to_string();
     let (steer_tx, steer_rx) = mpsc::channel(16);
     let interrupt = CancellationToken::new();
-    let pending_inputs: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending_inputs: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Vec<UserInputAnswer>>>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
 
     {
         let mut sessions = state.sessions.lock().await;
@@ -266,21 +269,21 @@ async fn start_session_run(
         request_input: Box::new(move |questions: Vec<UserInputQuestion>| {
             let (tx, rx) = oneshot::channel();
             let request_id = uuid::Uuid::new_v4().to_string();
+            pending_for_input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(request_id.clone(), tx);
             let notif = JsonRpcNotification::new(
                 "session.input_requested",
                 SessionInputRequestedParams {
                     thread_id: req_thread_id.clone(),
-                    request_id: request_id.clone(),
+                    request_id,
                     questions,
                 },
             );
             if let Ok(json_str) = serde_json::to_string(&notif) {
                 let _ = out_for_input.send(json_str);
             }
-            let pending = pending_for_input.clone();
-            tokio::spawn(async move {
-                pending.lock().await.insert(request_id, tx);
-            });
             rx
         }),
         steering: steer_rx,

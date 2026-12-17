@@ -87,7 +87,9 @@ class OrbitSessionStoreTest {
 
             assertEquals("", state.streamingText)
             assertEquals(TranscriptKind.USER, state.transcript[0].kind)
+            assertEquals(1L, state.transcript[0].seq)
             assertEquals(TranscriptKind.ASSISTANT, state.transcript[1].kind)
+            assertEquals(2L, state.transcript[1].seq)
             assertEquals("p-123", repo.getProviderSessionRef(threadId, harnessId)?.providerSessionId)
         } finally {
             storeScope.cancel()
@@ -117,6 +119,7 @@ private class FakeBridgePort : AgentBridgePort {
     override suspend fun disconnect() {}
     override suspend fun health(): Result<Boolean> = Result.success(true)
     override suspend fun listHarnesses(): Result<List<HarnessDescriptor>> = Result.success(emptyList())
+    override suspend fun listModels(harnessId: HarnessId): Result<List<String>> = Result.success(emptyList())
     override suspend fun startTurn(request: StartTurnRequest): Result<TurnId> = Result.success(TurnId("t-1"))
     override suspend fun steerTurn(threadId: ThreadId, message: String): Result<Unit> = Result.success(Unit)
     override suspend fun interruptTurn(threadId: ThreadId): Result<Unit> = Result.success(Unit)
@@ -163,7 +166,8 @@ private class InMemorySessionRepository : SessionRepository {
     }
     override suspend fun appendTranscriptItem(item: TranscriptItem) {
         val flow = transcripts.getOrPut(item.threadId) { MutableStateFlow(emptyList()) }
-        flow.value = flow.value + item
+        val nextSeq = (flow.value.maxOfOrNull { it.seq } ?: 0L) + 1L
+        flow.value = flow.value + item.copy(seq = nextSeq)
     }
     override suspend fun savePendingInput(input: PendingInput) {}
     override suspend fun updatePendingInputStatus(requestId: RequestId, status: PendingInputStatus) {}

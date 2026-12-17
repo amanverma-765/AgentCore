@@ -81,4 +81,46 @@ class WebSocketAgentBridgeTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun `emits TurnInterrupted for active turn on unexpected disconnect`() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(
+                object : WebSocketListener() {
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (text.contains("\"session.run\"")) {
+                            webSocket.send("""{"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-99"}}""")
+                            webSocket.close(1011, "bridge crashed")
+                        }
+                    }
+                },
+            ),
+        )
+        server.start()
+
+        try {
+            val bridge = WebSocketAgentBridge()
+            bridge.connect(BridgeEndpoint(server.hostName, server.port, "tok")).getOrThrow()
+
+            val interrupted = async(start = CoroutineStart.UNDISPATCHED) {
+                bridge.events.first()
+            }
+            bridge.startTurn(
+                StartTurnRequest(
+                    threadId = ThreadId("th-crash"),
+                    harnessId = HarnessId("claude-code"),
+                    model = "claude-sonnet-4-5",
+                    prompt = "Hi",
+                    workingDir = "/root/ws",
+                ),
+            ).getOrThrow()
+
+            val env = withTimeout(2_000) { interrupted.await() }
+            assertEquals(ThreadId("th-crash"), env.threadId)
+            assertTrue(env.event is AgentEvent.TurnInterrupted)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

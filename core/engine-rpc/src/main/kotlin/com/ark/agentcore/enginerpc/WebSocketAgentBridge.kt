@@ -46,6 +46,7 @@ internal class WebSocketAgentBridge(
 
     private val nextId = AtomicLong(1L)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonRpcInboundDto>>()
+    private val activeThreads = ConcurrentHashMap.newKeySet<ThreadId>()
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -53,11 +54,15 @@ internal class WebSocketAgentBridge(
     @Volatile
     private var connectedEndpoint: BridgeEndpoint? = null
 
+    @Volatile
+    private var intentionalDisconnect = false
+
     override suspend fun connect(endpoint: BridgeEndpoint): Result<Unit> {
         if (webSocket != null && connectedEndpoint == endpoint) {
             return Result.success(Unit)
         }
         disconnect()
+        intentionalDisconnect = false
 
         val opened = CompletableDeferred<Result<Unit>>()
         val request = Request.Builder()
@@ -82,12 +87,28 @@ internal class WebSocketAgentBridge(
                         opened.complete(Result.failure(t))
                     }
                     failAllPending(t)
+                    if (!intentionalDisconnect) {
+                        interruptActiveThreads()
+                    }
+                    this@WebSocketAgentBridge.webSocket = null
+                    connectedEndpoint = null
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                    failAllPending(IllegalStateException("WebSocket closing ($code): $reason"))
+                    if (!intentionalDisconnect) {
+                        interruptActiveThreads()
+                    }
                     this@WebSocketAgentBridge.webSocket = null
                     connectedEndpoint = null
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     failAllPending(IllegalStateException("WebSocket closed ($code): $reason"))
+                    if (!intentionalDisconnect) {
+                        interruptActiveThreads()
+                    }
                     this@WebSocketAgentBridge.webSocket = null
                     connectedEndpoint = null
                 }
@@ -98,9 +119,11 @@ internal class WebSocketAgentBridge(
     }
 
     override suspend fun disconnect() {
+        intentionalDisconnect = true
         webSocket?.close(1000, "Client disconnect")
         webSocket = null
         connectedEndpoint = null
+        activeThreads.clear()
         failAllPending(IllegalStateException("Disconnected"))
     }
 
@@ -134,6 +157,18 @@ internal class WebSocketAgentBridge(
             }
         }
 
+    override suspend fun listModels(harnessId: HarnessId): Result<List<String>> =
+        rpcCall(
+            "harness.models",
+            buildJsonObject { put("harnessId", harnessId.value) },
+        ).map { result ->
+            val arr = result.jsonObject["models"]?.jsonArray ?: return@map emptyList()
+            arr.mapNotNull { el ->
+                el.jsonObject["id"]?.jsonPrimitive?.contentOrNull
+                    ?: el.jsonObject["name"]?.jsonPrimitive?.contentOrNull
+            }
+        }
+
     override suspend fun startTurn(request: StartTurnRequest): Result<TurnId> {
         val params = buildJsonObject {
             put("threadId", request.threadId.value)
@@ -151,11 +186,16 @@ internal class WebSocketAgentBridge(
                 },
             )
         }
-        return rpcCall("session.run", params).map { result ->
-            val turnId = result.jsonObject["turnId"]?.jsonPrimitive?.contentOrNull
+        activeThreads.add(request.threadId)
+        val result = rpcCall("session.run", params).map { res ->
+            val turnId = res.jsonObject["turnId"]?.jsonPrimitive?.contentOrNull
                 ?: throw IllegalStateException("Missing turnId in session.run response")
             TurnId(turnId)
         }
+        if (result.isFailure) {
+            activeThreads.remove(request.threadId)
+        }
+        return result
     }
 
     override suspend fun steerTurn(threadId: ThreadId, message: String): Result<Unit> =
@@ -233,6 +273,12 @@ internal class WebSocketAgentBridge(
                 val eventObj = params["event"]?.jsonObject ?: return
                 val metaObj = params["providerMeta"] as? JsonObject
                 val mapped = AgentEventMapper.mapSessionEvent(seq, eventObj, metaObj) ?: return
+                if (mapped is AgentEvent.TurnCompleted ||
+                    mapped is AgentEvent.TurnFailed ||
+                    mapped is AgentEvent.TurnInterrupted
+                ) {
+                    activeThreads.remove(threadId)
+                }
                 _events.tryEmit(BridgeEventEnvelope(threadId, mapped))
             }
 
@@ -250,6 +296,14 @@ internal class WebSocketAgentBridge(
                     ),
                 )
             }
+        }
+    }
+
+    private fun interruptActiveThreads() {
+        val threads = activeThreads.toList()
+        activeThreads.clear()
+        for (threadId in threads) {
+            _events.tryEmit(BridgeEventEnvelope(threadId, AgentEvent.TurnInterrupted(seq = 0L)))
         }
     }
 

@@ -120,6 +120,7 @@ private class FakeAgentBridgePort(
     override suspend fun disconnect() {}
     override suspend fun health(): Result<Boolean> = Result.success(true)
     override suspend fun listHarnesses(): Result<List<HarnessDescriptor>> = Result.success(emptyList())
+    override suspend fun listModels(harnessId: HarnessId): Result<List<String>> = Result.success(emptyList())
     override suspend fun startTurn(request: StartTurnRequest): Result<TurnId> {
         lastStartRequest = request
         return if (failStartTurn) Result.failure(IllegalStateException("rpc error")) else Result.success(TurnId("turn-1"))
