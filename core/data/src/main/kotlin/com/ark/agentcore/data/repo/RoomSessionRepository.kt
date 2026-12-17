@@ -107,6 +107,31 @@ internal class RoomSessionRepository(
         }
     }
 
+    override suspend fun upsertToolCall(
+        threadId: ThreadId,
+        callId: String,
+        createdAtEpochMs: Long,
+        providerMetaJson: String?,
+        transform: (TranscriptContent.ToolCall?) -> TranscriptContent.ToolCall,
+    ) {
+        db.withTransaction {
+            val existingEntity = db.transcriptDao().getById(callId)
+            val existingCall = existingEntity?.toDomain()?.content as? TranscriptContent.ToolCall
+            val merged = transform(existingCall)
+            val seq = existingEntity?.seq ?: ((db.transcriptDao().maxSeq(threadId.value) ?: 0L) + 1L)
+            db.transcriptDao().upsert(
+                TranscriptItem(
+                    id = callId,
+                    threadId = threadId,
+                    seq = seq,
+                    content = merged,
+                    providerMetaJson = providerMetaJson ?: existingEntity?.providerMetaJson,
+                    createdAtEpochMs = existingEntity?.createdAtEpochMs ?: createdAtEpochMs,
+                ).toEntity(),
+            )
+        }
+    }
+
     override suspend fun savePendingInput(input: PendingInput) {
         db.pendingInputDao().upsert(input.toEntity())
     }

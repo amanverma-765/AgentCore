@@ -1,0 +1,3 @@
+# Canonical Transcript Seq Ownership and SessionCoordinator
+
+`RoomSessionRepository` is the single canonical owner of persisted transcript `seq` ordering and atomic `Tool Call` merging (`upsertToolCall`), rather than trusting wire `seq` values or merging against in-memory MVI UI state. `SessionCoordinator` owns the full `Turn` and thread lifecycle (startup reconciliation, `Execution Config` merging, streaming buffers, `User Input Question` / `User Input Answer` transitions, and thread deletion), leaving `OrbitSessionStore` as a thin MVI projection over `SessionCoordinator` and `SessionRepository` flows.

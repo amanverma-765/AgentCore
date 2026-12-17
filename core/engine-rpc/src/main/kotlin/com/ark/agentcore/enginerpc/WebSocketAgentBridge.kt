@@ -21,10 +21,16 @@ import com.ark.agentcore.domain.model.UserInputAnswer
 import com.ark.agentcore.domain.model.UserInputQuestion
 import com.ark.agentcore.domain.model.Worktree
 import com.ark.agentcore.domain.model.WorktreeSpec
-import com.ark.agentcore.domain.port.AgentBridgePort
+import com.ark.agentcore.domain.port.AuthBridgePort
+import com.ark.agentcore.domain.port.GuestRuntimePort
+import com.ark.agentcore.domain.port.HarnessCatalogPort
+import com.ark.agentcore.domain.port.TurnBridgePort
+import com.ark.agentcore.domain.port.WorkspaceGitPort
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -46,23 +52,34 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.koin.dsl.binds
 import org.koin.dsl.module
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 val engineRpcModule = module {
-    single<AgentBridgePort> { WebSocketAgentBridge() }
+    single {
+        val runtime = get<GuestRuntimePort>()
+        WebSocketAgentBridge(ensureEndpoint = { runtime.ensureReady() })
+    } binds arrayOf(
+        TurnBridgePort::class,
+        HarnessCatalogPort::class,
+        WorkspaceGitPort::class,
+        AuthBridgePort::class,
+    )
 }
 
 internal class WebSocketAgentBridge(
+    private val ensureEndpoint: suspend () -> Result<BridgeEndpoint>,
     private val client: OkHttpClient = OkHttpClient(),
     private val json: Json = Json { ignoreUnknownKeys = true },
     private val requestTimeoutMs: Long = 15_000L,
-) : AgentBridgePort {
+) : TurnBridgePort, HarnessCatalogPort, WorkspaceGitPort, AuthBridgePort {
 
     private val _events = MutableSharedFlow<BridgeEventEnvelope>(extraBufferCapacity = 256)
     override val events: Flow<BridgeEventEnvelope> = _events
 
+    private val connectMutex = Mutex()
     private val nextId = AtomicLong(1L)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonRpcInboundDto>>()
     private val activeThreads = ConcurrentHashMap.newKeySet<ThreadId>()
@@ -73,17 +90,18 @@ internal class WebSocketAgentBridge(
     @Volatile
     private var connectedEndpoint: BridgeEndpoint? = null
 
-    @Volatile
-    private var intentionalDisconnect = false
-
-    override suspend fun connect(endpoint: BridgeEndpoint): Result<Unit> {
-        if (webSocket != null && connectedEndpoint == endpoint) {
-            return Result.success(Unit)
+    private suspend fun ensureConnected(): Result<WebSocket> = connectMutex.withLock {
+        val endpoint = ensureEndpoint().getOrElse { return Result.failure(it) }
+        val existing = webSocket
+        if (existing != null && connectedEndpoint == endpoint) {
+            return Result.success(existing)
         }
-        disconnect()
-        intentionalDisconnect = false
+        existing?.close(1000, "Reconnecting")
+        webSocket = null
+        connectedEndpoint = null
+        failAllPending(IllegalStateException("Reconnecting"))
 
-        val opened = CompletableDeferred<Result<Unit>>()
+        val opened = CompletableDeferred<Result<WebSocket>>()
         val request = Request.Builder()
             .url("ws://${endpoint.host}:${endpoint.port}")
             .header("Authorization", "Bearer ${endpoint.bearerToken}")
@@ -94,7 +112,7 @@ internal class WebSocketAgentBridge(
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     connectedEndpoint = endpoint
-                    opened.complete(Result.success(Unit))
+                    opened.complete(Result.success(webSocket))
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -102,34 +120,16 @@ internal class WebSocketAgentBridge(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (!opened.isCompleted) {
-                        opened.complete(Result.failure(t))
-                    }
-                    failAllPending(t)
-                    if (!intentionalDisconnect) {
-                        interruptActiveThreads()
-                    }
-                    this@WebSocketAgentBridge.webSocket = null
-                    connectedEndpoint = null
+                    handleSocketClosed(webSocket, t, opened)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(code, reason)
-                    failAllPending(IllegalStateException("WebSocket closing ($code): $reason"))
-                    if (!intentionalDisconnect) {
-                        interruptActiveThreads()
-                    }
-                    this@WebSocketAgentBridge.webSocket = null
-                    connectedEndpoint = null
+                    handleSocketClosed(webSocket, IllegalStateException("WebSocket closing ($code): $reason"), opened)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    failAllPending(IllegalStateException("WebSocket closed ($code): $reason"))
-                    if (!intentionalDisconnect) {
-                        interruptActiveThreads()
-                    }
-                    this@WebSocketAgentBridge.webSocket = null
-                    connectedEndpoint = null
+                    handleSocketClosed(webSocket, IllegalStateException("WebSocket closed ($code): $reason"), opened)
                 }
             },
         )
@@ -137,13 +137,20 @@ internal class WebSocketAgentBridge(
         return withTimeout(requestTimeoutMs) { opened.await() }
     }
 
-    override suspend fun disconnect() {
-        intentionalDisconnect = true
-        webSocket?.close(1000, "Client disconnect")
-        webSocket = null
-        connectedEndpoint = null
-        activeThreads.clear()
-        failAllPending(IllegalStateException("Disconnected"))
+    private fun handleSocketClosed(
+        socket: WebSocket,
+        cause: Throwable,
+        opened: CompletableDeferred<Result<WebSocket>>,
+    ) {
+        if (!opened.isCompleted) {
+            opened.complete(Result.failure(cause))
+        }
+        if (webSocket === socket) {
+            webSocket = null
+            connectedEndpoint = null
+        }
+        failAllPending(cause)
+        interruptActiveThreads()
     }
 
     override suspend fun health(): Result<Boolean> =
@@ -373,7 +380,7 @@ internal class WebSocketAgentBridge(
         ).map { }
 
     private suspend fun rpcCall(method: String, params: JsonElement): Result<JsonElement> {
-        val ws = webSocket ?: return Result.failure(IllegalStateException("Not connected to bridge"))
+        var ws = ensureConnected().getOrElse { return Result.failure(it) }
         val id = nextId.getAndIncrement()
         val deferred = CompletableDeferred<JsonRpcInboundDto>()
         pending[id] = deferred
@@ -383,8 +390,16 @@ internal class WebSocketAgentBridge(
             JsonRpcRequestDto(id = id, method = method, params = params),
         )
         if (!ws.send(payload)) {
-            pending.remove(id)
-            return Result.failure(IllegalStateException("Failed to send WebSocket frame"))
+            webSocket = null
+            connectedEndpoint = null
+            ws = ensureConnected().getOrElse {
+                pending.remove(id)
+                return Result.failure(it)
+            }
+            if (!ws.send(payload)) {
+                pending.remove(id)
+                return Result.failure(IllegalStateException("Failed to send WebSocket frame"))
+            }
         }
 
         return try {

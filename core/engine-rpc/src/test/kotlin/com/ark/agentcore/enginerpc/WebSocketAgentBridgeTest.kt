@@ -51,14 +51,12 @@ class WebSocketAgentBridgeTest {
         server.start()
 
         try {
-            val bridge = WebSocketAgentBridge()
             val endpoint = BridgeEndpoint(
                 host = server.hostName,
                 port = server.port,
                 bearerToken = "secret-tok",
             )
-            assertTrue(bridge.connect(endpoint).isSuccess)
-            assertEquals("Bearer secret-tok", capturedAuth)
+            val bridge = WebSocketAgentBridge(ensureEndpoint = { Result.success(endpoint) })
 
             val firstEventDeferred = async(start = CoroutineStart.UNDISPATCHED) {
                 bridge.events.first()
@@ -74,13 +72,12 @@ class WebSocketAgentBridgeTest {
                 ),
             )
             assertEquals(TurnId("turn-42"), turnResult.getOrThrow())
+            assertEquals("Bearer secret-tok", capturedAuth)
 
             val env = withTimeout(2_000) { firstEventDeferred.await() }
             assertEquals(ThreadId("th-1"), env.threadId)
             val delta = env.event as AgentEvent.TextDelta
             assertEquals("hello", delta.text)
-
-            bridge.disconnect()
         } finally {
             server.shutdown()
         }
@@ -104,8 +101,9 @@ class WebSocketAgentBridgeTest {
         server.start()
 
         try {
-            val bridge = WebSocketAgentBridge()
-            bridge.connect(BridgeEndpoint(server.hostName, server.port, "tok")).getOrThrow()
+            val bridge = WebSocketAgentBridge(
+                ensureEndpoint = { Result.success(BridgeEndpoint(server.hostName, server.port, "tok")) },
+            )
 
             val interrupted = async(start = CoroutineStart.UNDISPATCHED) {
                 bridge.events.first()
@@ -167,8 +165,9 @@ class WebSocketAgentBridgeTest {
         server.start()
 
         try {
-            val bridge = WebSocketAgentBridge()
-            bridge.connect(BridgeEndpoint(server.hostName, server.port, "tok")).getOrThrow()
+            val bridge = WebSocketAgentBridge(
+                ensureEndpoint = { Result.success(BridgeEndpoint(server.hostName, server.port, "tok")) },
+            )
 
             val eventsDeferred = async(start = CoroutineStart.UNDISPATCHED) {
                 bridge.events.take(5).toList()

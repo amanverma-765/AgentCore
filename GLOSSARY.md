@@ -38,3 +38,9 @@ An isolated git working tree created for a thread from a repository and base bra
 
 ## Git File Status
 The working-tree state (`GitFileStatus` / `GitFileState`) of a modified, added, deleted, or untracked file inside a workspace or `Worktree`.
+
+## Turn
+A single user-initiated agent execution cycle within a thread—from prompt submission with its resolved **Execution Config**, **Attachment**s, and credentials through streaming **Transcript Content**, **Tool Call**s, and **User Input Question**s to completion or interruption.
+
+## Account
+A configured credential identity for a **Harness Descriptor**—backed either by an encrypted API key or an **OAuth Login Session** profile directory—used to resolve turn environment variables.

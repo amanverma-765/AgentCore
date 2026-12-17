@@ -3,12 +3,10 @@ package com.ark.agentcore.proot
 import android.content.Context
 import android.os.PowerManager
 import com.ark.agentcore.domain.concurrency.DispatcherProvider
-import com.ark.agentcore.domain.model.AccountId
 import com.ark.agentcore.domain.model.BridgeEndpoint
-import com.ark.agentcore.domain.model.HarnessId
 import com.ark.agentcore.domain.model.RuntimeState
-import com.ark.agentcore.domain.model.ThreadId
 import com.ark.agentcore.domain.port.GuestRuntimePort
+import com.ark.agentcore.domain.storage.GuestWorkspaceFiles
 import com.ark.proot.BindMount
 import com.ark.proot.ProotConfig
 import com.ark.proot.ProotEngine
@@ -28,7 +26,6 @@ import org.koin.android.ext.koin.androidContext
 import org.koin.dsl.module
 import java.io.Closeable
 import java.io.File
-import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.UUID
@@ -39,10 +36,6 @@ internal interface GuestRuntimeAdapter {
     fun openBridgeTerminal(port: Int, token: String): Closeable
     fun isPortOpen(host: String, port: Int): Boolean
     fun isIgnoringBatteryOptimizations(): Boolean
-    fun ensureOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): String
-    fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId)
-    fun stageAttachment(threadId: ThreadId, fileName: String, openStream: () -> InputStream): String
-    fun deleteThreadAttachments(threadId: ThreadId)
     fun syncForegroundService(active: Boolean)
     fun acquireWakeLock()
     fun releaseWakeLock()
@@ -118,41 +111,6 @@ internal class ProotGuestRuntime(
             adapter.sweepOrphans()
         }
     }
-
-    override suspend fun prepareOAuthProfileDir(
-        harnessId: HarnessId,
-        accountId: AccountId,
-    ): Result<String> = withContext(dispatchers.io) {
-        runCatching {
-            adapter.ensureOAuthProfileDir(harnessId, accountId)
-        }
-    }
-
-    override suspend fun deleteOAuthProfileDir(
-        harnessId: HarnessId,
-        accountId: AccountId,
-    ): Result<Unit> = withContext(dispatchers.io) {
-        runCatching {
-            adapter.deleteOAuthProfileDir(harnessId, accountId)
-        }
-    }
-
-    override suspend fun stageAttachment(
-        threadId: ThreadId,
-        fileName: String,
-        openStream: () -> InputStream,
-    ): Result<String> = withContext(dispatchers.io) {
-        runCatching {
-            adapter.stageAttachment(threadId, fileName, openStream)
-        }
-    }
-
-    override suspend fun deleteThreadAttachments(threadId: ThreadId): Result<Unit> =
-        withContext(dispatchers.io) {
-            runCatching {
-                adapter.deleteThreadAttachments(threadId)
-            }
-        }
 
     private suspend fun startBridgeWithBackoff(
         port: Int,
@@ -234,53 +192,7 @@ private class AndroidProotAdapter(
         return pm.isIgnoringBatteryOptimizations(appContext.packageName)
     }
 
-    override fun ensureOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): String {
-        val harnessSeg = requireSafePathSegment("harnessId", harnessId.value)
-        val accountSeg = requireSafePathSegment("accountId", accountId.value)
-        val prootEngine = getOrCreateEngine()
-        val guestRelative = "var/lib/agentcore/accounts/$harnessSeg/$accountSeg"
-        val hostDir = File(prootEngine.rootfsDir, guestRelative)
-        if (!hostDir.exists() && !hostDir.mkdirs()) {
-            throw IllegalStateException("Failed to create OAuth profile dir: ${hostDir.absolutePath}")
-        }
-        return "/$guestRelative"
-    }
-
-    override fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId) {
-        val harnessSeg = requireSafePathSegment("harnessId", harnessId.value)
-        val accountSeg = requireSafePathSegment("accountId", accountId.value)
-        val prootEngine = getOrCreateEngine()
-        File(prootEngine.rootfsDir, "var/lib/agentcore/accounts/$harnessSeg/$accountSeg").deleteRecursively()
-    }
-
-    override fun stageAttachment(
-        threadId: ThreadId,
-        fileName: String,
-        openStream: () -> InputStream,
-    ): String {
-        val threadSeg = requireSafePathSegment("threadId", threadId.value)
-        val safeName = requireSafePathSegment("fileName", fileName)
-        val prootEngine = getOrCreateEngine()
-        val guestRelativeDir = "var/lib/agentcore/attachments/$threadSeg"
-        val hostDir = File(prootEngine.rootfsDir, guestRelativeDir)
-        if (!hostDir.exists() && !hostDir.mkdirs()) {
-            throw IllegalStateException("Failed to create attachments dir: ${hostDir.absolutePath}")
-        }
-        val stagedName = "${UUID.randomUUID()}-$safeName"
-        val hostFile = File(hostDir, stagedName)
-        openStream().use { input ->
-            hostFile.outputStream().use { output ->
-                input.copyTo(output)
-            }
-        }
-        return "/$guestRelativeDir/$stagedName"
-    }
-
-    override fun deleteThreadAttachments(threadId: ThreadId) {
-        val threadSeg = requireSafePathSegment("threadId", threadId.value)
-        val prootEngine = getOrCreateEngine()
-        File(prootEngine.rootfsDir, "var/lib/agentcore/attachments/$threadSeg").deleteRecursively()
-    }
+    fun rootfsDir(): File = getOrCreateEngine().rootfsDir
 
     override fun syncForegroundService(active: Boolean) {
         val prootEngine = engine ?: return
@@ -337,29 +249,24 @@ private class AndroidProotAdapter(
     }
 }
 
-internal fun requireSafePathSegment(label: String, value: String): String {
-    require(
-        value.isNotEmpty() &&
-            value != "." &&
-            value != ".." &&
-            !value.contains('/') &&
-            !value.contains('\\') &&
-            !value.contains('\u0000'),
-    ) {
-        "Unsafe $label path segment: $value"
-    }
-    return value
-}
-
 val prootModule = module {
+    single {
+        AndroidProotAdapter(
+            context = androidContext(),
+            runtimeConfig = get(),
+        )
+    }
     single<GuestRuntimePort> {
-        val cfg: ProotRuntimeConfig = get()
         ProotGuestRuntime(
-            adapter = AndroidProotAdapter(
-                context = androidContext(),
-                runtimeConfig = cfg,
-            ),
-            runtimeConfig = cfg,
+            adapter = get<AndroidProotAdapter>(),
+            runtimeConfig = get(),
+            dispatchers = get(),
+        )
+    }
+    single {
+        val adapter = get<AndroidProotAdapter>()
+        GuestWorkspaceFiles(
+            rootfsDir = { adapter.rootfsDir() },
             dispatchers = get(),
         )
     }

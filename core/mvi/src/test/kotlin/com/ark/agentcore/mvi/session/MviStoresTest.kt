@@ -25,6 +25,7 @@ import com.ark.agentcore.domain.model.SlashCommand
 import com.ark.agentcore.domain.model.StartTurnRequest
 import com.ark.agentcore.domain.model.Thread
 import com.ark.agentcore.domain.model.ThreadId
+import com.ark.agentcore.domain.model.TranscriptContent
 import com.ark.agentcore.domain.model.TranscriptItem
 import com.ark.agentcore.domain.model.TurnId
 import com.ark.agentcore.domain.model.TurnStatus
@@ -33,15 +34,22 @@ import com.ark.agentcore.domain.model.Workspace
 import com.ark.agentcore.domain.model.WorkspaceId
 import com.ark.agentcore.domain.model.Worktree
 import com.ark.agentcore.domain.model.WorktreeSpec
-import com.ark.agentcore.domain.port.AgentBridgePort
-import com.ark.agentcore.domain.port.CredentialVaultPort
+import com.ark.agentcore.domain.account.AccountManager
+import com.ark.agentcore.domain.concurrency.DispatcherProvider
+import com.ark.agentcore.domain.port.ApiKeyStore
+import com.ark.agentcore.domain.port.AuthBridgePort
 import com.ark.agentcore.domain.port.GuestRuntimePort
+import com.ark.agentcore.domain.port.HarnessCatalogPort
 import com.ark.agentcore.domain.port.SessionRepository
+import com.ark.agentcore.domain.port.TurnBridgePort
+import com.ark.agentcore.domain.port.WorkspaceGitPort
+import com.ark.agentcore.domain.storage.GuestWorkspaceFiles
 import com.ark.agentcore.mvi.account.AccountSideEffect
 import com.ark.agentcore.mvi.account.OrbitAccountStore
 import com.ark.agentcore.mvi.git.OrbitWorkspaceGitStore
 import com.ark.agentcore.mvi.harness.OrbitHarnessCatalogStore
 import com.ark.agentcore.mvi.workspace.OrbitWorkspaceStore
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -56,21 +64,32 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.InputStream
+import java.io.File
+import java.nio.file.Files
 
 class MviStoresTest {
 
     @Test
     fun `WorkspaceStore creates and deletes threads with worktree and attachment cleanup`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val rootfs = Files.createTempDirectory("agentcore-mvi-test").toFile()
+        val guestFiles = GuestWorkspaceFiles(
+            rootfsDir = { rootfs },
+            dispatchers = object : DispatcherProvider {
+                override val io: CoroutineDispatcher = Dispatchers.Unconfined
+                override val default: CoroutineDispatcher = Dispatchers.Unconfined
+                override val main: CoroutineDispatcher = Dispatchers.Unconfined
+            },
+        )
         val repo = TestRepo()
         val runtime = TestRuntime()
         val bridge = TestBridge()
-        val vault = TestVault()
-        val coordinator = SessionCoordinator(scope, runtime, bridge, repo, vault)
-        val store = OrbitWorkspaceStore(scope, repo, runtime, bridge, coordinator)
+        val accountManager = AccountManager(scope, repo, TestApiKeyStore(), guestFiles, bridge)
+        val coordinator = SessionCoordinator(scope, runtime, bridge, repo, accountManager, guestFiles, bridge)
+        val store = OrbitWorkspaceStore(scope, repo, bridge, coordinator)
 
         try {
             store.createWorkspace("app", "/root/app").join()
@@ -89,22 +108,35 @@ class MviStoresTest {
             }
             assertEquals("/root/app/.agentcore-worktrees/t1", th.worktree?.path)
 
+            val attachmentDir = File(rootfs, "var/lib/agentcore/attachments/${th.id.value}")
+            attachmentDir.mkdirs()
+            File(attachmentDir, "test.txt").writeText("hi")
+
             store.deleteThread(th.id).join()
-            assertTrue(runtime.deletedAttachments.contains(th.id))
+            assertFalse(attachmentDir.exists())
             assertTrue(bridge.deletedWorktrees.contains("/root/app/.agentcore-worktrees/t1"))
         } finally {
             scope.cancel()
+            rootfs.deleteRecursively()
         }
     }
 
     @Test
     fun `AccountStore drives headless OAuth login and emits OpenUrl without terminal`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val rootfs = Files.createTempDirectory("agentcore-oauth-test").toFile()
+        val guestFiles = GuestWorkspaceFiles(
+            rootfsDir = { rootfs },
+            dispatchers = object : DispatcherProvider {
+                override val io: CoroutineDispatcher = Dispatchers.Unconfined
+                override val default: CoroutineDispatcher = Dispatchers.Unconfined
+                override val main: CoroutineDispatcher = Dispatchers.Unconfined
+            },
+        )
         val repo = TestRepo()
-        val runtime = TestRuntime()
         val bridge = TestBridge()
-        val vault = TestVault()
-        val store = OrbitAccountStore(scope, repo, vault, runtime, bridge, pollIntervalMs = 10L)
+        val accountManager = AccountManager(scope, repo, TestApiKeyStore(), guestFiles, bridge, pollIntervalMs = 10L)
+        val store = OrbitAccountStore(scope, accountManager)
 
         try {
             val openUrlDeferred = async {
@@ -122,16 +154,16 @@ class MviStoresTest {
             assertEquals("work", accounts.first().label)
         } finally {
             scope.cancel()
+            rootfs.deleteRecursively()
         }
     }
 
     @Test
     fun `HarnessCatalogStore and WorkspaceGitStore surface harnesses, commands, status, and diffs`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val runtime = TestRuntime()
         val bridge = TestBridge()
-        val catalog = OrbitHarnessCatalogStore(scope, runtime, bridge)
-        val git = OrbitWorkspaceGitStore(scope, runtime, bridge)
+        val catalog = OrbitHarnessCatalogStore(scope, bridge)
+        val git = OrbitWorkspaceGitStore(scope, bridge)
 
         try {
             catalog.refresh().join()
@@ -154,29 +186,17 @@ class MviStoresTest {
 }
 
 private class TestRuntime : GuestRuntimePort {
-    val deletedAttachments = mutableListOf<ThreadId>()
     override val runtimeState: StateFlow<RuntimeState> = MutableStateFlow(RuntimeState.Uninitialized)
     override val batteryOptimizationRecommended: Flow<Unit> = emptyFlow()
     override suspend fun ensureReady(): Result<BridgeEndpoint> = Result.success(BridgeEndpoint(port = 4000, bearerToken = "t"))
     override suspend fun stop() {}
     override suspend fun runOrphanSweep() {}
-    override suspend fun prepareOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<String> =
-        Result.success("/var/lib/agentcore/accounts/${harnessId.value}/${accountId.value}")
-    override suspend fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<Unit> = Result.success(Unit)
-    override suspend fun stageAttachment(threadId: ThreadId, fileName: String, openStream: () -> InputStream): Result<String> =
-        Result.success("/var/lib/agentcore/attachments/${threadId.value}/$fileName")
-    override suspend fun deleteThreadAttachments(threadId: ThreadId): Result<Unit> {
-        deletedAttachments.add(threadId)
-        return Result.success(Unit)
-    }
 }
 
-private class TestBridge : AgentBridgePort {
+private class TestBridge : TurnBridgePort, HarnessCatalogPort, WorkspaceGitPort, AuthBridgePort {
     val deletedWorktrees = mutableListOf<String>()
     private var pollStatus = AgentLoginStatus.PENDING
     override val events: Flow<BridgeEventEnvelope> = emptyFlow()
-    override suspend fun connect(endpoint: BridgeEndpoint): Result<Unit> = Result.success(Unit)
-    override suspend fun disconnect() {}
     override suspend fun health(): Result<Boolean> = Result.success(true)
     override suspend fun listHarnesses(): Result<List<HarnessDescriptor>> =
         Result.success(listOf(HarnessDescriptor(id = HarnessId.CLAUDE_CODE, name = "Claude Code", installed = true)))
@@ -212,12 +232,10 @@ private class TestBridge : AgentBridgePort {
     override suspend fun authCancel(loginId: String): Result<Unit> = Result.success(Unit)
 }
 
-private class TestVault : CredentialVaultPort {
+private class TestApiKeyStore : ApiKeyStore {
     override suspend fun storeApiKey(accountId: AccountId, apiKey: String) {}
     override suspend fun getApiKey(accountId: AccountId): String? = null
     override suspend fun deleteApiKey(accountId: AccountId) {}
-    override suspend fun resolveTurnEnv(account: Account, prepareOAuthDir: suspend (HarnessId, AccountId) -> Result<String>): Result<Map<String, String>> =
-        Result.success(emptyMap())
 }
 
 private class TestRepo : SessionRepository {
@@ -253,6 +271,13 @@ private class TestRepo : SessionRepository {
     override suspend fun saveProviderSessionRef(ref: ProviderSessionRef) {}
     override suspend fun appendTranscriptItem(item: TranscriptItem) {}
     override suspend fun upsertTranscriptItem(item: TranscriptItem) {}
+    override suspend fun upsertToolCall(
+        threadId: ThreadId,
+        callId: String,
+        createdAtEpochMs: Long,
+        providerMetaJson: String?,
+        transform: (TranscriptContent.ToolCall?) -> TranscriptContent.ToolCall,
+    ) {}
     override suspend fun savePendingInput(input: PendingInput) {}
     override suspend fun updatePendingInputStatus(requestId: RequestId, status: PendingInputStatus) {}
     override suspend fun getDefaultAccount(harnessId: HarnessId): Account? =

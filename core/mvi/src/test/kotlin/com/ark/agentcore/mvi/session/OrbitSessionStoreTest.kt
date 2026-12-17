@@ -32,11 +32,16 @@ import com.ark.agentcore.domain.model.Workspace
 import com.ark.agentcore.domain.model.WorkspaceId
 import com.ark.agentcore.domain.model.Worktree
 import com.ark.agentcore.domain.model.WorktreeSpec
-import com.ark.agentcore.domain.port.AgentBridgePort
-import com.ark.agentcore.domain.port.CredentialVaultPort
+import com.ark.agentcore.domain.account.AccountManager
+import com.ark.agentcore.domain.concurrency.DispatcherProvider
+import com.ark.agentcore.domain.port.ApiKeyStore
+import com.ark.agentcore.domain.port.AuthBridgePort
 import com.ark.agentcore.domain.port.GuestRuntimePort
 import com.ark.agentcore.domain.port.SessionRepository
+import com.ark.agentcore.domain.port.TurnBridgePort
+import com.ark.agentcore.domain.storage.GuestWorkspaceFiles
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,6 +59,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class OrbitSessionStoreTest {
 
@@ -69,22 +75,26 @@ class OrbitSessionStoreTest {
         val bridge = FakeBridgePort()
         val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val store = OrbitSessionStore(
-                scope = storeScope,
-                threadId = threadId,
+            val coordinator = SessionCoordinator(
+                appScope = storeScope,
                 runtimePort = FakeRuntimePort(),
                 bridgePort = bridge,
                 sessionRepository = repo,
-                credentialVault = FakeVaultPort(),
+                accountManager = fakeAccountManager(storeScope, repo),
+                guestFiles = fakeGuestFiles(),
+                gitPort = FakeGitPort(),
                 clockMs = { 10L },
             )
+            val store = coordinator.storeFor(threadId)
 
             withTimeout(2_000) {
                 while (bridge.subscriberCount == 0) delay(5)
             }
 
             store.sendMessage("Hi").join()
-            assertEquals(TurnStatus.RUNNING, store.container.stateFlow.value.turnStatus)
+            withTimeout(2_000) {
+                store.container.stateFlow.first { it.turnStatus == TurnStatus.RUNNING }
+            }
 
             bridge.emit(threadId, AgentEvent.ReasoningDelta(seq = 1L, text = "Thinking... "))
             bridge.emit(threadId, AgentEvent.TextDelta(seq = 2L, text = "Hello "))
@@ -97,7 +107,9 @@ class OrbitSessionStoreTest {
 
             bridge.emit(threadId, AgentEvent.TurnCompleted(seq = 4L, turnId = TurnId("t-1"), providerSessionId = "p-123"))
             val state = withTimeout(2_000) {
-                store.container.stateFlow.first { it.turnStatus == TurnStatus.IDLE && it.transcript.size == 3 }
+                store.container.stateFlow.first {
+                    it.turnStatus == TurnStatus.IDLE && it.transcript.size == 3 && it.streamingText.isEmpty()
+                }
             }
 
             assertEquals("", state.streamingText)
@@ -130,12 +142,21 @@ class OrbitSessionStoreTest {
         val bridge = FakeBridgePort()
         val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
+            val accountManager = AccountManager(
+                scope = storeScope,
+                sessionRepository = repo,
+                apiKeyStore = FakeApiKeyStore(),
+                guestFiles = fakeGuestFiles(),
+                authBridge = FakeAuthBridge(),
+            )
             val coordinator = SessionCoordinator(
                 appScope = storeScope,
                 runtimePort = FakeRuntimePort(),
                 bridgePort = bridge,
                 sessionRepository = repo,
-                credentialVault = FakeVaultPort(),
+                accountManager = accountManager,
+                guestFiles = fakeGuestFiles(),
+                gitPort = FakeGitPort(),
                 clockMs = { 100L },
             )
             val store = coordinator.storeFor(threadId)
@@ -151,7 +172,7 @@ class OrbitSessionStoreTest {
     }
 
     @Test
-    fun `marks thread failed in Room when ensureReady fails`() = runBlocking {
+    fun `marks thread failed in Room when startTurn fails`(): Unit = runBlocking {
         val repo = InMemorySessionRepository()
         val wsId = WorkspaceId("ws-1")
         val threadId = ThreadId("th-fail")
@@ -160,18 +181,22 @@ class OrbitSessionStoreTest {
 
         val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val store = OrbitSessionStore(
-                scope = storeScope,
-                threadId = threadId,
-                runtimePort = FakeRuntimePort(failEnsureReady = true),
-                bridgePort = FakeBridgePort(),
+            val coordinator = SessionCoordinator(
+                appScope = storeScope,
+                runtimePort = FakeRuntimePort(),
+                bridgePort = FakeBridgePort(failStartTurn = true),
                 sessionRepository = repo,
-                credentialVault = FakeVaultPort(),
+                accountManager = fakeAccountManager(storeScope, repo),
+                guestFiles = fakeGuestFiles(),
+                gitPort = FakeGitPort(),
                 clockMs = { 200L },
             )
+            val store = coordinator.storeFor(threadId)
             store.sendMessage("hello").join()
             assertEquals(TurnStatus.FAILED, repo.getThread(threadId)?.turnStatus)
-            assertEquals(TurnStatus.FAILED, store.container.stateFlow.value.turnStatus)
+            withTimeout(2_000) {
+                store.container.stateFlow.first { it.turnStatus == TurnStatus.FAILED }
+            }
         } finally {
             storeScope.cancel()
         }
@@ -188,15 +213,17 @@ class OrbitSessionStoreTest {
         val bridge = FakeBridgePort()
         val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val store = OrbitSessionStore(
-                scope = storeScope,
-                threadId = threadId,
+            val coordinator = SessionCoordinator(
+                appScope = storeScope,
                 runtimePort = FakeRuntimePort(),
                 bridgePort = bridge,
                 sessionRepository = repo,
-                credentialVault = FakeVaultPort(),
+                accountManager = fakeAccountManager(storeScope, repo),
+                guestFiles = fakeGuestFiles(),
+                gitPort = FakeGitPort(),
                 clockMs = { 10L },
             )
+            val store = coordinator.storeFor(threadId)
             withTimeout(2_000) {
                 while (bridge.subscriberCount == 0) delay(5)
             }
@@ -209,7 +236,9 @@ class OrbitSessionStoreTest {
 
             bridge.emit(threadId, AgentEvent.TurnInterrupted(seq = 2L))
             val state = withTimeout(2_000) {
-                store.container.stateFlow.first { it.turnStatus == TurnStatus.INTERRUPTED && it.transcript.size == 2 }
+                store.container.stateFlow.first {
+                    it.turnStatus == TurnStatus.INTERRUPTED && it.transcript.size == 2 && it.streamingText.isEmpty()
+                }
             }
 
             assertEquals("", state.streamingText)
@@ -237,7 +266,9 @@ class OrbitSessionStoreTest {
                 runtimePort = runtime,
                 bridgePort = bridge,
                 sessionRepository = repo,
-                credentialVault = FakeVaultPort(),
+                accountManager = fakeAccountManager(storeScope, repo),
+                guestFiles = fakeGuestFiles(),
+                gitPort = FakeGitPort(),
             )
             coordinator.launchStartupReconciliation()
             val store = coordinator.storeFor(threadId)
@@ -254,6 +285,18 @@ class OrbitSessionStoreTest {
             storeScope.cancel()
         }
     }
+}
+
+private fun fakeGuestFiles(): GuestWorkspaceFiles {
+    val dir = Files.createTempDirectory("agentcore-session-test").toFile()
+    return GuestWorkspaceFiles(
+        rootfsDir = { dir },
+        dispatchers = object : DispatcherProvider {
+            override val io: CoroutineDispatcher = Dispatchers.Unconfined
+            override val default: CoroutineDispatcher = Dispatchers.Unconfined
+            override val main: CoroutineDispatcher = Dispatchers.Unconfined
+        },
+    )
 }
 
 private class FakeRuntimePort(
@@ -276,23 +319,11 @@ private class FakeRuntimePort(
         sweepGate?.await()
         orphanSwept = true
     }
-
-    override suspend fun prepareOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<String> =
-        Result.success("/var/lib/agentcore/accounts/${harnessId.value}/${accountId.value}")
-
-    override suspend fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<Unit> =
-        Result.success(Unit)
-
-    override suspend fun stageAttachment(
-        threadId: ThreadId,
-        fileName: String,
-        openStream: () -> java.io.InputStream,
-    ): Result<String> = Result.success("/var/lib/agentcore/attachments/${threadId.value}/$fileName")
-
-    override suspend fun deleteThreadAttachments(threadId: ThreadId): Result<Unit> = Result.success(Unit)
 }
 
-private class FakeBridgePort : AgentBridgePort {
+private class FakeBridgePort(
+    private val failStartTurn: Boolean = false,
+) : TurnBridgePort {
     var lastStartRequest: StartTurnRequest? = null
     private val _events = MutableSharedFlow<BridgeEventEnvelope>(extraBufferCapacity = 32)
     override val events: Flow<BridgeEventEnvelope> = _events
@@ -302,15 +333,8 @@ private class FakeBridgePort : AgentBridgePort {
         _events.emit(BridgeEventEnvelope(threadId, event))
     }
 
-    override suspend fun connect(endpoint: BridgeEndpoint): Result<Unit> = Result.success(Unit)
-    override suspend fun disconnect() {}
-    override suspend fun health(): Result<Boolean> = Result.success(true)
-    override suspend fun listHarnesses(): Result<List<HarnessDescriptor>> = Result.success(emptyList())
-    override suspend fun listModels(harnessId: HarnessId): Result<List<String>> = Result.success(emptyList())
-    override suspend fun listCommands(harnessId: HarnessId, workingDir: String): Result<HarnessCommandsResult> =
-        Result.success(HarnessCommandsResult())
-    override suspend fun installHarness(harnessId: HarnessId): Result<Unit> = Result.success(Unit)
     override suspend fun startTurn(request: StartTurnRequest): Result<TurnId> {
+        if (failStartTurn) return Result.failure(IllegalStateException("bridge down"))
         lastStartRequest = request
         return Result.success(TurnId("t-1"))
     }
@@ -321,39 +345,41 @@ private class FakeBridgePort : AgentBridgePort {
         requestId: RequestId,
         answers: List<UserInputAnswer>,
     ): Result<Unit> = Result.success(Unit)
-
-    override suspend fun gitStatus(repoPath: String): Result<GitStatusResult> = Result.success(GitStatusResult())
-    override suspend fun gitDiff(repoPath: String, path: String?): Result<String> = Result.success("")
-    override suspend fun gitHistory(repoPath: String, limit: Int, cursor: Int?): Result<GitHistoryPage> =
-        Result.success(GitHistoryPage())
-    override suspend fun worktreeCreate(spec: WorktreeSpec): Result<Worktree> =
-        Result.success(Worktree(spec.repoPath, "${spec.repoPath}/.wt", "agentcore/wt"))
-    override suspend fun worktreeDelete(repoPath: String, worktreePath: String): Result<Unit> = Result.success(Unit)
-    override suspend fun worktreeList(repoPath: String): Result<List<Worktree>> = Result.success(emptyList())
-    override suspend fun authStart(harnessId: HarnessId, accountId: AccountId, profileDir: String): Result<AgentLoginStart> =
-        Result.success(AgentLoginStart("l1", "https://example.com", AgentLoginMode.PASTE_CODE))
-    override suspend fun authPoll(loginId: String): Result<AgentLoginPoll> =
-        Result.success(AgentLoginPoll(AgentLoginStatus.DONE))
-    override suspend fun authSubmitCode(loginId: String, code: String): Result<AgentLoginPoll> =
-        Result.success(AgentLoginPoll(AgentLoginStatus.DONE))
-    override suspend fun authCancel(loginId: String): Result<Unit> = Result.success(Unit)
 }
 
-private class FakeVaultPort : CredentialVaultPort {
+private class FakeGitPort : com.ark.agentcore.domain.port.WorkspaceGitPort {
+    override suspend fun gitStatus(repoPath: String) = Result.success(GitStatusResult())
+    override suspend fun gitDiff(repoPath: String, path: String?) = Result.success("")
+    override suspend fun gitHistory(repoPath: String, limit: Int, cursor: Int?) = Result.success(GitHistoryPage())
+    override suspend fun worktreeCreate(spec: WorktreeSpec) =
+        Result.success(Worktree(spec.repoPath, "${spec.repoPath}/.wt", "agentcore/wt"))
+    override suspend fun worktreeDelete(repoPath: String, worktreePath: String) = Result.success(Unit)
+    override suspend fun worktreeList(repoPath: String) = Result.success(emptyList<Worktree>())
+}
+
+private fun fakeAccountManager(scope: CoroutineScope, repo: SessionRepository): AccountManager =
+    AccountManager(
+        scope = scope,
+        sessionRepository = repo,
+        apiKeyStore = FakeApiKeyStore(),
+        guestFiles = fakeGuestFiles(),
+        authBridge = FakeAuthBridge(),
+    )
+
+private class FakeApiKeyStore : ApiKeyStore {
     override suspend fun storeApiKey(accountId: AccountId, apiKey: String) {}
     override suspend fun getApiKey(accountId: AccountId): String? = null
     override suspend fun deleteApiKey(accountId: AccountId) {}
-    override suspend fun resolveTurnEnv(
-        account: Account,
-        prepareOAuthDir: suspend (HarnessId, AccountId) -> Result<String>,
-    ): Result<Map<String, String>> =
-        if (account.authKind == AuthKind.OAUTH) {
-            prepareOAuthDir(account.harnessId, account.id).map { dir ->
-                mapOf("CLAUDE_CONFIG_DIR" to dir)
-            }
-        } else {
-            Result.success(emptyMap())
-        }
+}
+
+private class FakeAuthBridge : AuthBridgePort {
+    override suspend fun authStart(harnessId: HarnessId, accountId: AccountId, profileDir: String) =
+        Result.success(com.ark.agentcore.domain.model.AgentLoginStart("l1", "https://example.com", com.ark.agentcore.domain.model.AgentLoginMode.PASTE_CODE))
+    override suspend fun authPoll(loginId: String) =
+        Result.success(com.ark.agentcore.domain.model.AgentLoginPoll(com.ark.agentcore.domain.model.AgentLoginStatus.DONE))
+    override suspend fun authSubmitCode(loginId: String, code: String) =
+        Result.success(com.ark.agentcore.domain.model.AgentLoginPoll(com.ark.agentcore.domain.model.AgentLoginStatus.DONE))
+    override suspend fun authCancel(loginId: String) = Result.success(Unit)
 }
 
 private class InMemorySessionRepository(
@@ -406,6 +432,37 @@ private class InMemorySessionRepository(
         } else {
             val nextSeq = (flow.value.maxOfOrNull { it.seq } ?: 0L) + 1L
             flow.value = flow.value + item.copy(seq = nextSeq)
+        }
+    }
+    override suspend fun upsertToolCall(
+        threadId: ThreadId,
+        callId: String,
+        createdAtEpochMs: Long,
+        providerMetaJson: String?,
+        transform: (TranscriptContent.ToolCall?) -> TranscriptContent.ToolCall,
+    ) {
+        val flow = transcripts.getOrPut(threadId) { MutableStateFlow(emptyList()) }
+        val existingIdx = flow.value.indexOfFirst { it.id == callId }
+        val existingItem = if (existingIdx >= 0) flow.value[existingIdx] else null
+        val existingCall = existingItem?.content as? TranscriptContent.ToolCall
+        val merged = transform(existingCall)
+        if (existingIdx >= 0 && existingItem != null) {
+            flow.value = flow.value.toMutableList().also {
+                it[existingIdx] = existingItem.copy(
+                    content = merged,
+                    providerMetaJson = providerMetaJson ?: existingItem.providerMetaJson,
+                )
+            }
+        } else {
+            val nextSeq = (flow.value.maxOfOrNull { it.seq } ?: 0L) + 1L
+            flow.value = flow.value + TranscriptItem(
+                id = callId,
+                threadId = threadId,
+                seq = nextSeq,
+                content = merged,
+                providerMetaJson = providerMetaJson,
+                createdAtEpochMs = createdAtEpochMs,
+            )
         }
     }
     override suspend fun savePendingInput(input: PendingInput) {}

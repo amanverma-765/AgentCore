@@ -1,10 +1,7 @@
 package com.ark.agentcore.proot
 
 import com.ark.agentcore.domain.concurrency.DispatcherProvider
-import com.ark.agentcore.domain.model.AccountId
-import com.ark.agentcore.domain.model.HarnessId
 import com.ark.agentcore.domain.model.RuntimeState
-import com.ark.agentcore.domain.model.ThreadId
 import com.ark.proot.RootfsSource
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -16,9 +13,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
 import java.io.Closeable
-import java.io.InputStream
 
 class ProotGuestRuntimeTest {
 
@@ -86,30 +81,6 @@ class ProotGuestRuntimeTest {
         assertEquals(3, adapter.openCalls)
         assertTrue(runtime.runtimeState.value is RuntimeState.Degraded)
     }
-
-    @Test
-    fun `stageAttachment and deleteThreadAttachments delegate cleanly`() = runBlocking {
-        val adapter = FakeGuestRuntimeAdapter()
-        val runtime = ProotGuestRuntime(adapter, testConfig, testDispatchers)
-
-        val path = runtime.stageAttachment(ThreadId("th-1"), "image.png") {
-            ByteArrayInputStream(byteArrayOf(1, 2, 3))
-        }.getOrThrow()
-        assertEquals("/var/lib/agentcore/attachments/th-1/image.png", path)
-        assertEquals(3, adapter.stagedBytes)
-
-        runtime.deleteThreadAttachments(ThreadId("th-1")).getOrThrow()
-        assertTrue(adapter.attachmentsDeleted)
-    }
-
-    @Test
-    fun `requireSafePathSegment rejects traversal and accepts valid ids`() {
-        assertEquals("acc-1_ok", requireSafePathSegment("accountId", "acc-1_ok"))
-        for (bad in listOf("", ".", "..", "../etc", "a/b", "a\\b")) {
-            val res = runCatching { requireSafePathSegment("accountId", bad) }
-            assertTrue("Expected failure for '$bad'", res.isFailure)
-        }
-    }
 }
 
 private class FakeGuestRuntimeAdapter(
@@ -121,8 +92,6 @@ private class FakeGuestRuntimeAdapter(
     var wakeLockReleased = false
     var foregroundActive = false
     var shutdownCalled = false
-    var stagedBytes = 0
-    var attachmentsDeleted = false
 
     override fun sweepOrphans() {}
 
@@ -138,24 +107,6 @@ private class FakeGuestRuntimeAdapter(
     override fun isPortOpen(host: String, port: Int): Boolean = openCalls >= portOpenOnAttempt
 
     override fun isIgnoringBatteryOptimizations(): Boolean = ignoringBattery
-
-    override fun ensureOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): String =
-        "/var/lib/agentcore/accounts/${harnessId.value}/${accountId.value}"
-
-    override fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId) {}
-
-    override fun stageAttachment(
-        threadId: ThreadId,
-        fileName: String,
-        openStream: () -> InputStream,
-    ): String {
-        stagedBytes = openStream().use { it.readBytes().size }
-        return "/var/lib/agentcore/attachments/${threadId.value}/$fileName"
-    }
-
-    override fun deleteThreadAttachments(threadId: ThreadId) {
-        attachmentsDeleted = true
-    }
 
     override fun syncForegroundService(active: Boolean) {
         foregroundActive = active

@@ -19,6 +19,7 @@ import com.ark.agentcore.domain.model.RuntimeState
 import com.ark.agentcore.domain.model.StartTurnRequest
 import com.ark.agentcore.domain.model.Thread
 import com.ark.agentcore.domain.model.ThreadId
+import com.ark.agentcore.domain.model.TranscriptContent
 import com.ark.agentcore.domain.model.TranscriptItem
 import com.ark.agentcore.domain.model.TurnId
 import com.ark.agentcore.domain.model.TurnStatus
@@ -29,7 +30,6 @@ import com.ark.agentcore.domain.model.Worktree
 import com.ark.agentcore.domain.model.WorktreeSpec
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import java.io.InputStream
 
 interface GuestRuntimePort {
     val runtimeState: StateFlow<RuntimeState>
@@ -38,27 +38,11 @@ interface GuestRuntimePort {
     suspend fun ensureReady(): Result<BridgeEndpoint>
     suspend fun stop()
     suspend fun runOrphanSweep()
-    suspend fun prepareOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<String>
-    suspend fun deleteOAuthProfileDir(harnessId: HarnessId, accountId: AccountId): Result<Unit>
-    suspend fun stageAttachment(
-        threadId: ThreadId,
-        fileName: String,
-        openStream: () -> InputStream,
-    ): Result<String>
-
-    suspend fun deleteThreadAttachments(threadId: ThreadId): Result<Unit>
 }
 
-interface AgentBridgePort {
+interface TurnBridgePort {
     val events: Flow<BridgeEventEnvelope>
 
-    suspend fun connect(endpoint: BridgeEndpoint): Result<Unit>
-    suspend fun disconnect()
-    suspend fun health(): Result<Boolean>
-    suspend fun listHarnesses(): Result<List<HarnessDescriptor>>
-    suspend fun listModels(harnessId: HarnessId): Result<List<String>>
-    suspend fun listCommands(harnessId: HarnessId, workingDir: String): Result<HarnessCommandsResult>
-    suspend fun installHarness(harnessId: HarnessId): Result<Unit>
     suspend fun startTurn(request: StartTurnRequest): Result<TurnId>
     suspend fun steerTurn(threadId: ThreadId, message: String): Result<Unit>
     suspend fun interruptTurn(threadId: ThreadId): Result<Unit>
@@ -67,7 +51,17 @@ interface AgentBridgePort {
         requestId: RequestId,
         answers: List<UserInputAnswer>,
     ): Result<Unit>
+}
 
+interface HarnessCatalogPort {
+    suspend fun health(): Result<Boolean>
+    suspend fun listHarnesses(): Result<List<HarnessDescriptor>>
+    suspend fun listModels(harnessId: HarnessId): Result<List<String>>
+    suspend fun listCommands(harnessId: HarnessId, workingDir: String): Result<HarnessCommandsResult>
+    suspend fun installHarness(harnessId: HarnessId): Result<Unit>
+}
+
+interface WorkspaceGitPort {
     suspend fun gitStatus(repoPath: String): Result<GitStatusResult>
     suspend fun gitDiff(repoPath: String, path: String? = null): Result<String>
     suspend fun gitHistory(
@@ -79,7 +73,9 @@ interface AgentBridgePort {
     suspend fun worktreeCreate(spec: WorktreeSpec): Result<Worktree>
     suspend fun worktreeDelete(repoPath: String, worktreePath: String): Result<Unit>
     suspend fun worktreeList(repoPath: String): Result<List<Worktree>>
+}
 
+interface AuthBridgePort {
     suspend fun authStart(
         harnessId: HarnessId,
         accountId: AccountId,
@@ -110,6 +106,13 @@ interface SessionRepository {
     suspend fun saveProviderSessionRef(ref: ProviderSessionRef)
     suspend fun appendTranscriptItem(item: TranscriptItem)
     suspend fun upsertTranscriptItem(item: TranscriptItem)
+    suspend fun upsertToolCall(
+        threadId: ThreadId,
+        callId: String,
+        createdAtEpochMs: Long,
+        providerMetaJson: String?,
+        transform: (TranscriptContent.ToolCall?) -> TranscriptContent.ToolCall,
+    )
     suspend fun savePendingInput(input: PendingInput)
     suspend fun updatePendingInputStatus(requestId: RequestId, status: PendingInputStatus)
     suspend fun getDefaultAccount(harnessId: HarnessId): Account?
@@ -119,12 +122,8 @@ interface SessionRepository {
     suspend fun reconcileInterruptedOnStartup(): Int
 }
 
-interface CredentialVaultPort {
+interface ApiKeyStore {
     suspend fun storeApiKey(accountId: AccountId, apiKey: String)
     suspend fun getApiKey(accountId: AccountId): String?
     suspend fun deleteApiKey(accountId: AccountId)
-    suspend fun resolveTurnEnv(
-        account: Account,
-        prepareOAuthDir: suspend (HarnessId, AccountId) -> Result<String>,
-    ): Result<Map<String, String>>
 }

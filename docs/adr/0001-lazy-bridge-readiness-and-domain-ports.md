@@ -1,0 +1,3 @@
+# Lazy Bridge Readiness and Domain-Scoped Bridge Ports
+
+`WebSocketAgentBridge` owns runtime readiness and WebSocket connection/reconnection lazily inside `rpcCall` (via a `suspend () -> Result<BridgeEndpoint>` provider), rather than exposing `connect(BridgeEndpoint)` on the bridge port. The bridge interface itself is split into four domain-scoped ports (`TurnBridgePort`, `HarnessCatalogPort`, `WorkspaceGitPort`, `AuthBridgePort`) implemented by `WebSocketAgentBridge` over its shared `rpcCall` transport, so callers and tests only depend on the domain methods they use and never manage transport ordering.

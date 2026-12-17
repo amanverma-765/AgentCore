@@ -9,9 +9,8 @@ import com.ark.agentcore.domain.model.TurnStatus
 import com.ark.agentcore.domain.model.Workspace
 import com.ark.agentcore.domain.model.WorkspaceId
 import com.ark.agentcore.domain.model.WorktreeSpec
-import com.ark.agentcore.domain.port.AgentBridgePort
-import com.ark.agentcore.domain.port.GuestRuntimePort
 import com.ark.agentcore.domain.port.SessionRepository
+import com.ark.agentcore.domain.port.WorkspaceGitPort
 import com.ark.agentcore.mvi.session.SessionCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -59,8 +58,7 @@ interface WorkspaceStore : ContainerHost<WorkspaceMviState, WorkspaceSideEffect>
 internal class OrbitWorkspaceStore(
     scope: CoroutineScope,
     private val sessionRepository: SessionRepository,
-    private val runtimePort: GuestRuntimePort,
-    private val bridgePort: AgentBridgePort,
+    private val gitPort: WorkspaceGitPort,
     private val sessionCoordinator: SessionCoordinator,
     private val clockMs: () -> Long = System::currentTimeMillis,
 ) : WorkspaceStore {
@@ -128,7 +126,7 @@ internal class OrbitWorkspaceStore(
     override fun deleteWorkspace(workspaceId: WorkspaceId) = intent {
         val threads = state.threads.filter { it.workspaceId == workspaceId }
         for (t in threads) {
-            cleanupThreadResources(t)
+            sessionCoordinator.deleteThread(t.id)
         }
         sessionRepository.deleteWorkspace(workspaceId)
     }
@@ -143,9 +141,7 @@ internal class OrbitWorkspaceStore(
     ) = intent {
         val worktree = if (worktreeSpec != null) {
             runCatching {
-                val ep = runtimePort.ensureReady().getOrThrow()
-                bridgePort.connect(ep).getOrThrow()
-                bridgePort.worktreeCreate(worktreeSpec).getOrThrow()
+                gitPort.worktreeCreate(worktreeSpec).getOrThrow()
             }.getOrElse { err ->
                 postSideEffect(WorkspaceSideEffect.Error(err.message ?: "Failed to create worktree"))
                 return@intent
@@ -172,24 +168,6 @@ internal class OrbitWorkspaceStore(
     }
 
     override fun deleteThread(threadId: ThreadId) = intent {
-        val thread = sessionRepository.getThread(threadId)
-        if (thread != null) {
-            cleanupThreadResources(thread)
-        } else {
-            sessionCoordinator.evict(threadId)
-            runtimePort.deleteThreadAttachments(threadId)
-        }
-        sessionRepository.deleteThread(threadId)
-    }
-
-    private suspend fun cleanupThreadResources(thread: Thread) {
-        sessionCoordinator.evict(thread.id)
-        runtimePort.deleteThreadAttachments(thread.id)
-        val wt = thread.worktree ?: return
-        runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.worktreeDelete(wt.repoPath, wt.path).getOrThrow()
-        }
+        sessionCoordinator.deleteThread(threadId)
     }
 }

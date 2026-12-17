@@ -4,8 +4,7 @@ import com.ark.agentcore.domain.model.GitFileStatus
 import com.ark.agentcore.domain.model.GitHistoryPage
 import com.ark.agentcore.domain.model.Worktree
 import com.ark.agentcore.domain.model.WorktreeSpec
-import com.ark.agentcore.domain.port.AgentBridgePort
-import com.ark.agentcore.domain.port.GuestRuntimePort
+import com.ark.agentcore.domain.port.WorkspaceGitPort
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import org.orbitmvi.orbit.Container
@@ -37,8 +36,7 @@ interface WorkspaceGitStore : ContainerHost<WorkspaceGitMviState, WorkspaceGitSi
 
 internal class OrbitWorkspaceGitStore(
     scope: CoroutineScope,
-    private val runtimePort: GuestRuntimePort,
-    private val bridgePort: AgentBridgePort,
+    private val gitPort: WorkspaceGitPort,
 ) : WorkspaceGitStore {
 
     override val container: Container<WorkspaceGitMviState, WorkspaceGitSideEffect> =
@@ -59,10 +57,8 @@ internal class OrbitWorkspaceGitStore(
     ) {
         reduce { state.copy(isLoading = true) }
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            val status = bridgePort.gitStatus(repoPath).getOrThrow()
-            val worktrees = bridgePort.worktreeList(repoPath).getOrThrow()
+            val status = gitPort.gitStatus(repoPath).getOrThrow()
+            val worktrees = gitPort.worktreeList(repoPath).getOrThrow()
             status to worktrees
         }.onSuccess { (status, worktrees) ->
             reduce {
@@ -82,9 +78,7 @@ internal class OrbitWorkspaceGitStore(
     override fun loadDiff(path: String?) = intent {
         val repoPath = state.repoPath ?: return@intent
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.gitDiff(repoPath, path).getOrThrow()
+            gitPort.gitDiff(repoPath, path).getOrThrow()
         }.onSuccess { diff ->
             reduce { state.copy(selectedFileDiff = diff) }
         }.onFailure { err ->
@@ -95,9 +89,7 @@ internal class OrbitWorkspaceGitStore(
     override fun loadHistory(limit: Int, cursor: Int?) = intent {
         val repoPath = state.repoPath ?: return@intent
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.gitHistory(repoPath, limit, cursor).getOrThrow()
+            gitPort.gitHistory(repoPath, limit, cursor).getOrThrow()
         }.onSuccess { page ->
             reduce { state.copy(history = page) }
         }.onFailure { err ->
@@ -107,10 +99,8 @@ internal class OrbitWorkspaceGitStore(
 
     override fun createWorktree(spec: WorktreeSpec) = intent {
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.worktreeCreate(spec).getOrThrow()
-            bridgePort.worktreeList(spec.repoPath).getOrThrow()
+            gitPort.worktreeCreate(spec).getOrThrow()
+            gitPort.worktreeList(spec.repoPath).getOrThrow()
         }.onSuccess { worktrees ->
             reduce { state.copy(worktrees = worktrees) }
         }.onFailure { err ->
@@ -120,10 +110,8 @@ internal class OrbitWorkspaceGitStore(
 
     override fun deleteWorktree(repoPath: String, worktreePath: String) = intent {
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.worktreeDelete(repoPath, worktreePath).getOrThrow()
-            bridgePort.worktreeList(repoPath).getOrThrow()
+            gitPort.worktreeDelete(repoPath, worktreePath).getOrThrow()
+            gitPort.worktreeList(repoPath).getOrThrow()
         }.onSuccess { worktrees ->
             reduce { state.copy(worktrees = worktrees) }
         }.onFailure { err ->

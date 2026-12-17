@@ -3,8 +3,7 @@ package com.ark.agentcore.mvi.harness
 import com.ark.agentcore.domain.model.HarnessCommandsResult
 import com.ark.agentcore.domain.model.HarnessDescriptor
 import com.ark.agentcore.domain.model.HarnessId
-import com.ark.agentcore.domain.port.AgentBridgePort
-import com.ark.agentcore.domain.port.GuestRuntimePort
+import com.ark.agentcore.domain.port.HarnessCatalogPort
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import org.orbitmvi.orbit.Container
@@ -32,8 +31,7 @@ interface HarnessCatalogStore : ContainerHost<HarnessCatalogMviState, HarnessCat
 
 internal class OrbitHarnessCatalogStore(
     scope: CoroutineScope,
-    private val runtimePort: GuestRuntimePort,
-    private val bridgePort: AgentBridgePort,
+    private val catalogPort: HarnessCatalogPort,
 ) : HarnessCatalogStore {
 
     override val container: Container<HarnessCatalogMviState, HarnessCatalogSideEffect> =
@@ -42,9 +40,7 @@ internal class OrbitHarnessCatalogStore(
     override fun refresh() = intent {
         reduce { state.copy(isRefreshing = true) }
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.listHarnesses().getOrThrow()
+            catalogPort.listHarnesses().getOrThrow()
         }.onSuccess { list ->
             reduce { state.copy(harnesses = list, isRefreshing = false) }
         }.onFailure { err ->
@@ -55,9 +51,7 @@ internal class OrbitHarnessCatalogStore(
 
     override fun loadModels(harnessId: HarnessId) = intent {
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.listModels(harnessId).getOrThrow()
+            catalogPort.listModels(harnessId).getOrThrow()
         }.onSuccess { models ->
             reduce { state.copy(modelsByHarness = state.modelsByHarness + (harnessId to models)) }
         }.onFailure { err ->
@@ -67,9 +61,7 @@ internal class OrbitHarnessCatalogStore(
 
     override fun loadWorkspaceCommands(harnessId: HarnessId, workingDir: String) = intent {
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.listCommands(harnessId, workingDir).getOrThrow()
+            catalogPort.listCommands(harnessId, workingDir).getOrThrow()
         }.onSuccess { cmds ->
             reduce { state.copy(commandsByHarness = state.commandsByHarness + (harnessId to cmds)) }
         }.onFailure { err ->
@@ -80,10 +72,8 @@ internal class OrbitHarnessCatalogStore(
     override fun installHarness(harnessId: HarnessId) = intent {
         reduce { state.copy(installingHarnessId = harnessId) }
         runCatching {
-            val ep = runtimePort.ensureReady().getOrThrow()
-            bridgePort.connect(ep).getOrThrow()
-            bridgePort.installHarness(harnessId).getOrThrow()
-            bridgePort.listHarnesses().getOrThrow()
+            catalogPort.installHarness(harnessId).getOrThrow()
+            catalogPort.listHarnesses().getOrThrow()
         }.onSuccess { updated ->
             reduce { state.copy(harnesses = updated, installingHarnessId = null) }
         }.onFailure { err ->

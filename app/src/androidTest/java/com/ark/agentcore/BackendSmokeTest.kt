@@ -8,10 +8,14 @@ import com.ark.agentcore.domain.model.ThreadId
 import com.ark.agentcore.domain.model.TurnStatus
 import com.ark.agentcore.domain.model.Workspace
 import com.ark.agentcore.domain.model.WorkspaceId
-import com.ark.agentcore.domain.port.AgentBridgePort
-import com.ark.agentcore.domain.port.CredentialVaultPort
+import com.ark.agentcore.domain.account.AccountManager
+import com.ark.agentcore.domain.port.ApiKeyStore
+import com.ark.agentcore.domain.port.AuthBridgePort
 import com.ark.agentcore.domain.port.GuestRuntimePort
+import com.ark.agentcore.domain.port.HarnessCatalogPort
 import com.ark.agentcore.domain.port.SessionRepository
+import com.ark.agentcore.domain.port.TurnBridgePort
+import com.ark.agentcore.domain.port.WorkspaceGitPort
 import com.ark.agentcore.mvi.account.AccountStore
 import com.ark.agentcore.mvi.git.WorkspaceGitStore
 import com.ark.agentcore.mvi.harness.HarnessCatalogStore
@@ -31,9 +35,13 @@ class BackendSmokeTest {
     fun koinResolvesAllBackendPortsAndStores() {
         val koin = getKoin()
         assertNotNull(koin.get<GuestRuntimePort>())
-        assertNotNull(koin.get<AgentBridgePort>())
+        assertNotNull(koin.get<TurnBridgePort>())
+        assertNotNull(koin.get<HarnessCatalogPort>())
+        assertNotNull(koin.get<WorkspaceGitPort>())
+        assertNotNull(koin.get<AuthBridgePort>())
         assertNotNull(koin.get<SessionRepository>())
-        assertNotNull(koin.get<CredentialVaultPort>())
+        assertNotNull(koin.get<ApiKeyStore>())
+        assertNotNull(koin.get<AccountManager>())
         assertNotNull(koin.get<SessionCoordinator>())
         assertNotNull(koin.get<WorkspaceStore>())
         assertNotNull(koin.get<AccountStore>())
@@ -45,7 +53,7 @@ class BackendSmokeTest {
     fun roomAndTinkVaultWorkEndToEndOnDevice() = runBlocking {
         val koin = getKoin()
         val repo = koin.get<SessionRepository>()
-        val vault = koin.get<CredentialVaultPort>()
+        val vault = koin.get<ApiKeyStore>()
 
         val accId = AccountId("smoke-acc-1")
         vault.storeApiKey(accId, "sk-smoke-secret")
