@@ -39,24 +39,24 @@ All implementation classes inside `:core:*` are `internal`. Each implementation 
 
 | Module | Public Entrypoint | Key Types |
 |---|---|---|
-| `:core:domain` | — (pure models & ports) | `HarnessId`, `AgentEvent`, `DispatcherProvider`, `GuestRuntimePort`, `AgentBridgePort`, `SessionRepository`, `CredentialVaultPort` |
-| `:core:mvi` | `mviModule` | `SessionCoordinator`, `SessionStore` (`OrbitSessionStore`) |
-| `:core:engine-rpc` | `engineRpcModule` | `WebSocketAgentBridge`, `AgentEventMapper` |
+| `:core:domain` | — (pure models & ports) | `HarnessId`, `AgentEvent`, `TranscriptContent`, `ExecutionConfig`, `ApprovalMode`, `UserInputQuestion`/`Answer`, `Worktree`, `AgentLoginStart`/`Poll`, `GuestRuntimePort`, `AgentBridgePort`, `SessionRepository`, `CredentialVaultPort` |
+| `:core:mvi` | `mviModule` | `SessionCoordinator`, `SessionStore`, `WorkspaceStore`, `AccountStore`, `HarnessCatalogStore`, `WorkspaceGitStore` |
+| `:core:engine-rpc` | `engineRpcModule` | `WebSocketAgentBridge`, `AgentEventMapper` (1:1 `@Serializable` `zeron_proto` DTOs) |
 | `:core:proot` | `prootModule` | `ProotGuestRuntime`, `GuestRuntimeAdapter`, `ProotRuntimeConfig` |
-| `:core:data` | `dataModule` | `AgentCoreDatabase`, `RoomSessionRepository`, `TinkCredentialVault` |
+| `:core:data` | `dataModule` | `AgentCoreDatabase` (v2), `RoomSessionRepository`, `TinkCredentialVault` |
 | `:app` | `appModule`, `AgentCoreApp` | `DefaultDispatcherProvider`, `CoroutineScope(named("app"))`, `ProotRuntimeConfig` (`RootfsSource.PerAbi`) |
 
-> **UI Status**: `MainActivity.kt` is currently the Compose template placeholder; the UI layer is not yet wired to `SessionCoordinator`.
+> **UI Status**: `MainActivity.kt` is currently the Compose template placeholder; `:core:mvi` provides the complete headless frontend facade (`WorkspaceStore`, `AccountStore`, `HarnessCatalogStore`, `WorkspaceGitStore`, `SessionCoordinator`).
 
-### Thread Lifecycle & `SessionCoordinator`
+### Thread Lifecycle & `:core:mvi` Facade
 
-`SessionCoordinator` is a Koin `single` backed by the application `CoroutineScope(named("app"))` (`SupervisorJob() + Dispatchers.Default`). Calling `sessionCoordinator.storeFor(threadId)` returns a long-lived `SessionStore` (Orbit `ContainerHost<SessionMviState, SessionSideEffect>`) so switching threads or rotating/recreating an `Activity` never cancels an active agent turn or WebSocket stream. `SessionCoordinator` owns turn execution, Room `TurnStatus` transitions, partial-text preservation on interruption/failure, and startup reconciliation gating.
+`SessionCoordinator` is a Koin `single` backed by the application `CoroutineScope(named("app"))` (`SupervisorJob() + Dispatchers.Default`). Calling `sessionCoordinator.storeFor(threadId)` returns a long-lived `SessionStore` (Orbit `ContainerHost<SessionMviState, SessionSideEffect>`) so switching threads or rotating/recreating an `Activity` never cancels an active agent turn or WebSocket stream; `evict(threadId)` cancels the per-thread child scope on thread deletion. `WorkspaceStore`, `AccountStore`, `HarnessCatalogStore`, and `WorkspaceGitStore` expose workspace/thread CRUD, headless OAuth/API-key account management, harness discovery/installation, and git status/diff/worktree operations.
 
 ---
 
 ## 3. `agentcore-bridge` (Rust Daemon) & Wire Protocol
 
-`bridge/` is a standalone Cargo package (`edition = "2024"`) that compiles into a static Linux binary (`libagentcore_bridge.so` in `jniLibs/`). It registers seven canonical `zeron_harness` harnesses: `claude-code`, `codex`, `cursor`, `opencode`, `pi`, `muse`, and `omp`.
+`bridge/` is a standalone Cargo package (`edition = "2024"`) that compiles into a static Linux binary (`libagentcore_bridge.so` in `jniLibs/`). It registers twelve `zeron_harness` harnesses: seven native harnesses (`claude-code`, `codex`, `cursor`, `opencode`, `pi`, `muse`, `omp`) plus five `AcpHarness`es (`devin`, `grok`, `fx`, `hermes`, `antigravity`).
 
 ### Runtime Execution Model
 
@@ -70,15 +70,23 @@ All implementation classes inside `:core:*` are `internal`. Each implementation 
 
 **Client → Bridge Requests:**
 - `bridge.health` → `{ "ok": true }`
-- `harness.list` → `{ "harnesses": [{ "id", "name", "installed", "supportsSteering", "supportsPlan" }] }` (`WebSocketAgentBridge` maps capabilities `STREAMING`, `STEER`, `PLANNING`)
+- `harness.list` → `{ "harnesses": [{ "id", "name", "installed", "canInstall", "supportsSteering", "supportsPlan", "accessModes", "reasoningLevels" }] }`
 - `harness.models` (`{ "harnessId" }`) → `{ "models": [...] }`
-- `session.run` (`{ "threadId", "harnessId", "model", "prompt", "workingDir", "providerSessionId?", "env" }`) → `{ "turnId" }`
+- `harness.commands` (`{ "harnessId", "cwd" }`) → `{ "commands": [...], "skills": [...] }`
+- `harness.install` (`{ "harnessId" }`) → `{ "ok": true, "installed": true }`
+- `session.run` (`threadId` + flattened `zeron_proto::RunRequest` + `mcp?`, `extraMcp`, `env`, `systemInstructions?`, `disableNativeSubagents`; bridge pins `sandbox = "danger-full-access"`) → `{ "turnId" }`
 - `session.steer` (`{ "threadId", "message" }`) → `{ "ok": true }`
 - `session.interrupt` (`{ "threadId" }`) → `{ "ok": true }`
 - `session.respondInput` (alias `session.respond_input`; `{ "threadId", "requestId", "answers" }`) → `{ "ok": true }`
+- `git.status` (`{ "repoPath" }`) → `{ "branch"?, "files": [GitFileStatus] }`
+- `git.diff` (`{ "repoPath", "path"? }`) → `{ "diff" }`
+- `git.history` (`{ "repoPath", "limit", "cursor"? }`) → `GitHistoryPage`
+- `git.worktreeCreate` (`WorktreeSpec`), `git.worktreeDelete` (`{ "repoPath", "worktreePath" }`), `git.worktreeList` (`{ "repoPath" }`)
+- `auth.start` (`{ "harnessId", "accountId", "profileDir" }`) → `AgentLoginStart` (`mode: "browser" | "paste-code"`)
+- `auth.poll` (`{ "loginId" }`), `auth.submitCode` (`{ "loginId", "code" }`), `auth.cancel` (`{ "loginId" }`)
 
 **Bridge → Client Server Notifications:**
-- `session.event` (`{ "threadId", "seq", "event": <zeron_proto::AgentEvent>, "providerMeta"? }`) — `providerMeta` is currently emitted as `null`; bridge `seq` is a global monotonic counter, while Room assigns the authoritative per-thread `seq` transactionally on append. `ToolResult.output` is plain text on the wire and serialized as a JSON string by `AgentEventMapper`.
+- `session.event` (`{ "threadId", "seq", "event": <zeron_proto::AgentEvent>, "providerMeta"? }`) — decoded via 1:1 `@Serializable` `WireAgentEvent` DTOs in `JsonRpcWire.kt` (supporting `sessionStarted`, `textDelta`, `reasoningDelta`, `toolCall` tagged by `kind`, `toolResult` with `diff`/`previewPaths`/`exitCode`, `toolReviewed`, `planUsage`, `contextUsage`, `usage`, `availableCommands`, `subagent`, `generatedImage`, `visual`, `inputRequested`, `error`, `done`).
 - `session.input_requested` (`{ "threadId", "requestId", "questions" }`) — `bridge/src/server.rs` inserts the `oneshot` sender into `pending_inputs` synchronously before sending the notification so immediate `session.respondInput` replies never race.
 
 `agentcore-bridge` holds only active in-memory `TurnControl`, `CancellationToken`, `mpsc::Sender<SteerMessage>`, and pending `oneshot::Sender<Vec<UserInputAnswer>>` channels. It is stateless across restarts; Room in `:core:data` is the single source of truth.
@@ -87,13 +95,13 @@ All implementation classes inside `:core:*` are `internal`. Each implementation 
 
 ## 4. Persistence & Credential Isolation (`:core:data`)
 
-### Room Schema (`AgentCoreDatabase`)
+### Room Schema (`AgentCoreDatabase` v2)
 
-- `workspaces` (`WorkspaceEntity`): `id`, `name`, `guestPath`, `gitRemote?`, `createdAtEpochMs`
-- `threads` (`ThreadEntity`): `id`, `workspaceId`, `title`, `activeHarnessId`, `activeModel`, `turnStatus` (`IDLE` | `RUNNING` | `INTERRUPTED` | `FAILED`), `updatedAtEpochMs`
+- `workspaces` (`WorkspaceEntity`): `id`, `name`, `guestPath`, `gitRemote?`, `systemInstructions?`, `mcpServersJson`, `createdAtEpochMs`
+- `threads` (`ThreadEntity`): `id`, `workspaceId`, `title`, `activeHarnessId`, `activeModel`, `turnStatus` (`IDLE` | `RUNNING` | `INTERRUPTED` | `FAILED`), `executionConfigJson`, `systemInstructions?`, `mcpServersJson?`, `worktreeJson?`, `updatedAtEpochMs`
 - `provider_session_refs` (`ProviderSessionRefEntity`): composite PK `(threadId, harnessId)` → `providerSessionId` for resuming provider sessions or switching harnesses mid-thread
-- `transcript_items` (`TranscriptItemEntity`): `id`, `threadId`, `seq` (monotonic per-thread sequence assigned transactionally by `RoomSessionRepository.appendTranscriptItem`), `kind` (`USER` | `ASSISTANT` | `TOOL_CALL` | `PLAN` | `REASONING`), `contentJson`, `providerMetaJson?`, `createdAtEpochMs`
-- `pending_inputs` (`PendingInputEntity`): `id`, `threadId`, `requestId`, `payloadJson`, `status` (`PENDING` | `ANSWERED` | `EXPIRED`)
+- `transcript_items` (`TranscriptItemEntity`): `id`, `threadId`, `seq` (monotonic per-thread sequence assigned transactionally by `RoomSessionRepository`; `ToolCall` items are upserted by `callId`), `contentJson` (`kotlinx.serialization` `TranscriptContent`), `providerMetaJson?`, `createdAtEpochMs`
+- `pending_inputs` (`PendingInputEntity`): `id`, `threadId`, `requestId`, `questionsJson` (`List<UserInputQuestion>`), `status` (`PENDING` | `ANSWERED` | `EXPIRED`)
 - `accounts` (`AccountEntity`): `id`, `harnessId`, `authKind` (`OAUTH` | `API_KEY`), `label`, `guestProfilePath?`, `isDefault`
 
 ### Credential Storage (`TinkCredentialVault`)
@@ -107,8 +115,8 @@ All implementation classes inside `:core:*` are `internal`. Each implementation 
 
 ## 5. Crash, OOM, and Doze Recovery
 
-- **Bridge Restart Backoff & Mid-Session Disconnect**: `ProotGuestRuntime` (backed by its `GuestRuntimeAdapter` seam) retries bridge startup up to `maxBridgeRestarts` (default `3`) with exponential backoff (`500ms`, `1000ms`, ...). If the WebSocket drops unexpectedly mid-turn, `WebSocketAgentBridge` emits `AgentEvent.TurnInterrupted` for active threads so `OrbitSessionStore` flushes any partial streamed text and reconciles `RUNNING → INTERRUPTED` in Room immediately.
-- **Foreground Service & WakeLock**: `ProotEngine.sessions.autoManageForegroundService = true` reuses `:prootkit`'s `ProotForegroundService`, paired with `ProotWakeGuard` (`PARTIAL_WAKE_LOCK` + `WifiLock`). If battery-optimization exemption is missing, `ProotGuestRuntime` emits `batteryOptimizationRecommended`.
+- **Bridge Restart Backoff & Mid-Session Disconnect**: `ProotGuestRuntime` (backed by its `GuestRuntimeAdapter` seam) retries bridge startup up to `maxBridgeRestarts` (default `3`) with exponential backoff (`500ms`, `1000ms`, ...). If the WebSocket drops unexpectedly mid-turn, `WebSocketAgentBridge` emits `AgentEvent.TurnInterrupted` for active threads so `OrbitSessionStore` flushes any partial `streamingReasoning` and `streamingText` and reconciles `RUNNING → INTERRUPTED` in Room immediately.
+- **Foreground Service & WakeLock**: `ProotGuestRuntime` manages `:prootkit`'s `ProotForegroundService` (`prootEngine.sessions.autoManageForegroundService = false`) directly across `ensureReady()` and `stop()` so closing UI terminal tabs never stops the bridge service, paired with `ProotWakeGuard` (`PARTIAL_WAKE_LOCK` + `WifiLock`). If battery-optimization exemption is missing, `ProotGuestRuntime` emits `batteryOptimizationRecommended`.
 - **Startup Reconciliation**: `AgentCoreApp.onCreate` triggers `SessionCoordinator.launchStartupReconciliation()`, which gates any new `sendMessage` until it:
   1. Calls `ProotOrphanSweeper.sweep()` to clean up orphaned PRoot/bridge processes from a previous crash/OOM.
   2. Marks any stale `threads` with `turnStatus == 'RUNNING'` as `'INTERRUPTED'` and expires any `'PENDING'` rows in `pending_inputs` (`'EXPIRED'`).
